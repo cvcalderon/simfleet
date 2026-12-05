@@ -17,6 +17,7 @@ from simfleet.communications.protocol import (
 )
 from simfleet.utils.abstractstrategies import StrategyBehaviour
 
+from simfleet.utils.presenceutils import presence_bare_jid
 
 class FleetManagerAgent(SimfleetAgent):
     """
@@ -47,6 +48,7 @@ class FleetManagerAgent(SimfleetAgent):
         resetting the fleet manager state between simulations or sessions.
         """
         self.set("transport_agents", {})
+        self.transports_in_fleet = 0
 
     async def setup(self):
         """
@@ -111,29 +113,77 @@ class TransportRegistrationForFleetBehaviour(CyclicBehaviour):
     async def on_start(self):
         logger.debug("Strategy {} started in manager".format(type(self).__name__))
 
-    def add_transport(self, agent):
-        """
-        Adds a new transport agent to the fleet's internal store.
+    def uses_registered_presence(self):
+        opt_in = getattr(
+            self.agent, "uses_registered_presence", None
+        )
 
-        Args:
-            agent (dict): The details of the transport agent to be added.
-        """
+        return callable(opt_in) and opt_in()
+
+    def add_transport(self, agent):
+        """Register a transport in the fleet inventory."""
+        registry = self.get("transport_agents")
+
+        if self.uses_registered_presence():
+
+            jid = presence_bare_jid(agent.get("jid"))
+
+            if jid is None:
+                raise ValueError("Invalid transport JID")
+
+            registry[jid] = {**agent, "jid": jid}
+
+            self.agent.transports_in_fleet = len(registry)
+
+            logger.info(
+                "[REGISTRATION AUDIT][{}] Registered: {} | Total: {}".format(
+                    self.agent.name,
+                    list(registry.keys()),
+                    self.agent.transports_in_fleet
+                )
+            )
+
+            return
+
         self.agent.transports_in_fleet += 1
-        self.get("transport_agents")[agent["name"]] = agent
+        registry[agent["name"]] = agent
 
     def remove_transport(self, key):
-        """
-        Removes a transport agent from the fleet's internal store by its key.
+        """Remove a transport and keep the fleet counter consistent."""
+        registry = self.get("transport_agents")
 
-        Args:
-            key (str): The unique key representing the transport agent.
-        """
-        if key in self.get("transport_agents"):
-            del self.get("transport_agents")[key]
-            logger.debug("Deregistration of the TransporterAgent {}".format(key))
+        if self.uses_registered_presence():
+
+            jid = presence_bare_jid(key)
+
+            if jid is not None and jid in registry:
+                del registry[jid]
+
+                logger.debug(
+                    "Deregistration of the TransporterAgent {}".format(
+                        jid
+                    )
+                )
+
+            self.agent.transports_in_fleet = len(registry)
+
+            return
+
+        if key in registry:
+            del registry[key]
+
+            logger.debug(
+                "Deregistration of the TransporterAgent {}".format(
+                    key
+                )
+            )
+
             self.agent.transports_in_fleet -= 1
+
         else:
-            logger.debug("Cancelation of the registration in the Fleet")
+            logger.debug(
+                "Cancelation of the registration in the Fleet"
+            )
 
     async def accept_registration(self, agent_id):
         """
@@ -165,34 +215,99 @@ class TransportRegistrationForFleetBehaviour(CyclicBehaviour):
         await self.send(reply)
 
     async def run(self):
-        """
-            Listens for registration requests from transport agents and processes them by accepting or rejecting
-            them based on the fleet type.
-        """
+        """Handle transport registrations and Directory acceptance."""
         try:
-            msg = await self.receive(timeout=5)
-            if msg:
-                performative = msg.get_metadata("performative")
-                if performative == REQUEST_PERFORMATIVE:
-                    content = json.loads(msg.body)
-                    if content["fleet_type"] == self.agent.fleet_type:
-                        self.add_transport(content)
-                        await self.accept_registration(msg.sender)
-                        logger.debug(
-                            "Registration in the {} fleet to {}".format(self.agent.name,content.get("name"))
-                        )
-                    else:
-                        await self.reject_registration(msg.sender)
 
-                if performative == ACCEPT_PERFORMATIVE:
-                    self.agent.set_registration(True)
-                    logger.info("Registration in the dictionary of services")
+            msg = await self.receive(timeout=5)
+
+            if not msg:
+                return
+
+            performative = msg.get_metadata("performative")
+
+            if performative == REQUEST_PERFORMATIVE:
+
+                content = json.loads(msg.body)
+
+                if self.uses_registered_presence():
+
+                    if not isinstance(content, dict):
+                        await self.reject_registration(msg.sender)
+                        return
+
+                    sender = presence_bare_jid(msg.sender)
+                    claimed = presence_bare_jid(content.get("jid"))
+
+                    if sender is None or sender != claimed:
+                        logger.warning(
+                            "Agent[{}]: Registration JID mismatch: sender={}, claimed={}".format(
+                                self.agent.name,
+                                msg.sender,
+                                content.get("jid")
+                            )
+                        )
+
+                        await self.reject_registration(msg.sender)
+                        return
+
+                    content = {**content, "jid": sender}
+
+                if content.get("fleet_type") == self.agent.fleet_type:
+
+                    self.add_transport(content)
+
+                    if self.uses_registered_presence():
+                        self.agent.subscribe_registered_transport(
+                            content["jid"]
+                        )
+
+                    await self.accept_registration(msg.sender)
+
+                    logger.debug(
+                        "Registration in the {} fleet to {}".format(
+                            self.agent.name,
+                            content.get("name")
+                        )
+                    )
+
+                else:
+                    await self.reject_registration(msg.sender)
+
+            elif performative == ACCEPT_PERFORMATIVE:
+
+                if self.uses_registered_presence():
+
+                    directory = presence_bare_jid(
+                        self.agent.directory_id
+                    )
+
+                    if (
+                            directory is None
+                            or presence_bare_jid(msg.sender) != directory
+                    ):
+                        logger.warning(
+                            "Agent[{}]: Ignoring non-directory registration reply from {}".format(
+                                self.agent.name,
+                                msg.sender
+                            )
+                        )
+
+                        return
+
+                self.agent.set_registration(True)
+
+                logger.info(
+                    "Registration in the dictionary of services"
+                )
+
         except CancelledError:
             logger.debug("Cancelling async tasks...")
+
         except Exception as e:
             logger.error(
                 "EXCEPTION in RegisterBehaviour of Manager {}: {}".format(
-                    self.agent.name, e
+                    self.agent.name,
+                    e
                 )
             )
 
