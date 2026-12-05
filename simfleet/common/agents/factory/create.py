@@ -25,6 +25,7 @@ class Factory(ABC):
                      simulatorjid,
                      optional,
                      strategy,
+                     profile,
                      jid_directory,
                      bbox,
                      fleetmanager,
@@ -63,6 +64,7 @@ class DirectoryFactory(Factory):
                      class_=None,
                      optional=None,
                      strategy=None,
+                     profile=None,
                      jid_directory=None,
                      bbox=None,
                      fleetmanager=None,
@@ -114,6 +116,7 @@ class FleetManagerFactory(Factory):
                      class_=None,
                      optional=None,
                      strategy=None,
+                     profile=None,
                      jid_directory=None,
                      bbox=None,
                      fleetmanager=None,
@@ -147,7 +150,17 @@ class FleetManagerFactory(Factory):
                         """
         jid = f"{name}@{domain}"
         logger.debug("Creating FleetManager agent: {}".format(jid))
-        agent = FleetManagerAgent(jid, password)
+
+        # Load and instantiate agent class
+        if type(class_) is str:
+            agent_class = load_class(class_)
+            if optional is not None and not isinstance(optional, dict):
+                raise ValueError("FleetManager optional must be a dictionary")
+            agent = agent_class(jid, password, **(optional or {}))
+        else:
+            raise Exception("The agent needs a class in path format.")
+
+        # agent = FleetManagerAgent(jid, password)
         agent.set_id(name)
         agent.set_directory(jid_directory)
 
@@ -156,6 +169,9 @@ class FleetManagerFactory(Factory):
             agent.strategy = load_class(strategy)
         else:
             agent.strategy = default_strategy
+
+        if hasattr(agent, "configure_allocation_policy"):
+            agent.configure_allocation_policy()
 
         logger.debug("Assigning type {} to fleetmanager {}".format(fleet_type, agent.agent_id))
         agent.set_fleet_type(fleet_type)
@@ -177,6 +193,7 @@ class TransportFactory(Factory):
                      simulatorjid=None,
                      optional=None,
                      strategy=None,
+                     profile=None,
                      jid_directory=None,
                      bbox=None,
                      fleetmanager=None,
@@ -253,6 +270,9 @@ class TransportFactory(Factory):
         if services:
             agent.set_service_type(services)
 
+        if profile=="driving" or profile=="bike" or profile=="foot":
+            agent.set_osrm_profile(profile)
+
         # Bus line management
         if line:
             agent.set_line(line)
@@ -288,6 +308,7 @@ class CustomerFactory(Factory):
                      simulatorjid=None,
                      optional=None,
                      strategy=None,
+                     profile=None,
                      jid_directory=None,
                      bbox=None,
                      fleetmanager=None,
@@ -380,6 +401,7 @@ class StationFactory(Factory):
                     class_=None,
                     optional=None,
                     strategy=None,
+                    profile=None,
                     jid_directory=None,
                     bbox=None,
                     fleetmanager=None,
@@ -483,6 +505,7 @@ class TransportStopFactory(Factory):
                     class_=None,
                     optional=None,
                     strategy=None,
+                    profile=None,
                     jid_directory=None,
                     bbox=None,
                     fleetmanager=None,
@@ -565,6 +588,7 @@ class VehicleFactory(Factory):
                     class_=None,
                     optional=None,
                     strategy=None,
+                    profile=None,
                     jid_directory=None,
                     bbox=None,
                     fleetmanager=None,
