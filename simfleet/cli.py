@@ -5,6 +5,7 @@ import logging
 import sys
 import spade
 import asyncio
+from pathlib import Path
 
 import signal
 
@@ -13,6 +14,7 @@ from loguru import logger
 
 from simfleet.config import settings
 from simfleet.simulator import SimulatorAgent
+from simfleet.metrics.lib.mobilitystatistics import EDUCATIONAL_RESULT_FILES
 
 
 @click.command()
@@ -59,20 +61,33 @@ def main(name, output, max_time, autorun, config, verbose):
     else:
         logging.getLogger("slixmpp").setLevel(logging.WARNING)
 
+    # The educational statistics processor owns these output filenames.
+    if output:
+        destination = Path(output).resolve()
+        reserved = {Path(name).resolve(): name for name in EDUCATIONAL_RESULT_FILES}
+        if destination in reserved:
+            if reserved[destination] != "simfleet_events.json":
+                raise click.ClickException("--output cannot overwrite an educational metrics file")
+            logger.info("Educational events will be exported by the statistics processor")
+            output = None
+
     simfleet_config = settings.SimfleetConfig(config, name, max_time, verbose)
 
     simulator_name = "simulator_{}@{}".format(
         simfleet_config.simulation_name, simfleet_config.host
     )
 
-    simulator = SimulatorAgent(config=simfleet_config, agentjid=simulator_name, password=simfleet_config.simulation_password)   
+    simulator = SimulatorAgent(config=simfleet_config, agentjid=simulator_name, password=simfleet_config.simulation_password)
 
     async def run_simulation():
         loop = asyncio.get_running_loop()
         stop_event = asyncio.Event()
-        loop.add_signal_handler(signal.SIGINT, stop_event.set)
-
         try:
+            try:
+                loop.add_signal_handler(signal.SIGINT, stop_event.set)
+            except NotImplementedError:
+                logger.debug("Signal handlers are unavailable on this event loop")
+
             await simulator.start()
 
             if autorun:
@@ -83,6 +98,10 @@ def main(name, output, max_time, autorun, config, verbose):
 
             await simulator.stop()
 
+            if simulator.startup_error is not None:
+                logger.error(simulator.startup_error)
+                sys.exit(1)
+
             if output:
                 await simulator.write_file(output)
 
@@ -90,7 +109,7 @@ def main(name, output, max_time, autorun, config, verbose):
 
         except Exception as e:
             logger.error(f"An error occurred: {e}")
-            sys.exit(0)
+            sys.exit(1)
 
     spade.run(run_simulation())
 

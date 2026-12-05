@@ -1,7 +1,12 @@
 import pandas as pd
+from copy import deepcopy
 from datetime import datetime
+from itertools import count
+import math
 from typing import Optional, List, Dict, Callable
-import time
+
+
+_event_counter = count(1)
 
 
 class Event:
@@ -15,7 +20,9 @@ class Event:
         self.event_type = event_type  # Corresponds to "event" in your logs
         self.class_type = class_type.__name__  # New parameter to store the type of class
         self.timestamp = datetime.fromisoformat(timestamp) if timestamp else datetime.now()
-        self.details = details if details else {}  # Corresponds to "details" in your logs
+        self.details = deepcopy(details) if details else {}
+        self.event_order = next(_event_counter)
+        self.event_id = "event-{}".format(self.event_order)
 
     def to_dict(self) -> Dict:
         """Convert the event to a dictionary."""
@@ -24,7 +31,9 @@ class Event:
             "timestamp": self.timestamp,
             "event_type": self.event_type,
             "class_type": self.class_type,
-            "details": self.details
+            "details": deepcopy(self.details),
+            "event_id": self.event_id,
+            "event_order": self.event_order
         }
 
 
@@ -51,9 +60,9 @@ class StatisticsStore:
 
     def all(self, limit: Optional[int] = None) -> List[Event]:
         """
-        Returns all the events, until a limit if defined.
+        Returns independent copies of the events, until a limit if defined.
         """
-        return self.store[:limit]
+        return deepcopy(self.store[:limit])
 
     # Alternative - Erase
     def all_events(self) -> List[Dict]:
@@ -64,16 +73,16 @@ class StatisticsStore:
 
     def generate_partial_log(self) -> 'Log':
         """
-        Generates a partial log of all events associated with this agent.
+        Generates an independent partial log of this agent's events.
         """
-        return Log(self.all())
+        return Log(self.store)
 
 
 class Log:
     """A class representing the log of all events, with filtering functionality."""
 
     def __init__(self, events: Optional[List[Event]] = None):
-        self.events = events if events else []
+        self.events = deepcopy(events) if events else []
 
     def filter(self, criterion: Callable[[Event], bool]) -> 'Log':
         """
@@ -114,28 +123,29 @@ class Log:
 
     def add_events(self, other_log: 'Log') -> None:
         """Adds events from another log to this log."""
-        self.events.extend(other_log.events)
+        self.events.extend(deepcopy(other_log.events))
 
     def adjust_timestamps(self, simulator_timestamp: str) -> None:
         """
         Adjusts the timestamps of all events to be relative to the provided simulator timestamp.
         It also ensures that all timestamps are in seconds.
+        Already normalized timestamps are kept; use the same start for all logs.
 
         Args:
-            simulator_timestamp (str): The timestamp of the simulator in ISO format.
+            simulator_timestamp (str): Unix timestamp of the simulation start.
         """
-        # Convert the simulator timestamp
-        simulator_time = datetime.fromtimestamp(float(simulator_timestamp))
+        start = float(simulator_timestamp)
+        if not math.isfinite(start):
+            raise ValueError("Invalid simulation timestamp")
 
         for event in self.events:
-            if isinstance(event.timestamp, float):
-                event.timestamp = event.timestamp
-            elif isinstance(event.timestamp, datetime):
-                delta = event.timestamp - simulator_time
-                event.timestamp = delta.total_seconds()
-            else:
-                # If the timestamp is of another type, raise an error or handle it
+            if isinstance(event.timestamp, datetime):
+                event.timestamp = event.timestamp.timestamp() - start
+            elif not isinstance(event.timestamp, float):
                 raise TypeError(f"Unsupported timestamp type: {type(event.timestamp)}")
+
+            if not math.isfinite(event.timestamp):
+                raise ValueError("Invalid event timestamp")
 
     def sort_by_timestamp(self, reverse: bool = False) -> None:
         """
@@ -144,7 +154,10 @@ class Log:
         Args:
             reverse (bool): If True, sorts in descending order. Defaults to False (ascending order).
         """
-        self.events.sort(key=lambda event: event.timestamp, reverse=reverse)
+        self.events.sort(
+            key=lambda event: (event.timestamp, event.event_order),
+            reverse=reverse
+        )
 
     def to_dataframe(self, event_fields: List[str], details_fields: List[str]) -> pd.DataFrame:
         """
@@ -164,12 +177,12 @@ class Log:
             # Extract the specified fields from the event
             row = {}
             for field in event_fields:
-                row[field] = getattr(event, field, None)
+                row[field] = deepcopy(getattr(event, field, None))
             # Extract the specified fields from the "details"
             details_data = {}
 
             for field in details_fields:
-                details_data[field] = event.details.get(field, None)
+                details_data[field] = deepcopy(event.details.get(field, None))
             # Merge the event fields and details fields into a single row
             row.update(details_data)
             # Append the processed row to the data list
