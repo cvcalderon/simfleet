@@ -1,10 +1,12 @@
 import json
+from uuid import uuid4
 
 from loguru import logger
 from spade.message import Message
 from spade.template import Template
 
 from simfleet.utils.helpers import new_random_position
+from simfleet.utils.servicetrace import attach_trace
 
 from simfleet.communications.protocol import (
     REQUEST_PROTOCOL,
@@ -45,6 +47,7 @@ class TaxiCustomerAgent(CustomerAgent):
 
         #self.fleetmanagers = None      #CustomerAgent
         self.transport_assigned = None
+        self.service_trace = None
 
 
     # def set_fleetmanagers(self, fleetmanagers):
@@ -149,6 +152,20 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
                 msg.set_metadata("protocol", REQUEST_PROTOCOL)
                 msg.set_metadata("performative", REQUEST_PERFORMATIVE)
                 msg.body = json.dumps(content)
+
+                # One identifier per request sent to a fleet manager.
+                request_id = uuid4().hex
+                msg.set_metadata("request_id", request_id)
+                self.agent.events_store.emit(
+                    event_type="customer_request",
+                    details={
+                        "customer_id": str(self.agent.jid).split("/", 1)[0],
+                        "request_id": request_id,
+                        "fleetmanager_id": str(fleetmanager).split("/", 1)[0],
+                        "origin": content.get("origin"),
+                        "destination": content.get("dest"),
+                    }
+                )
                 await self.send(msg)
             logger.info(
                 "Agent[{}]: The agent asked for a transport to ({}).".format(
@@ -158,7 +175,7 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
         else:
             logger.warning("Agent[{}]: The agent has no fleet managers.".format(self.agent.name))
 
-    async def accept_transport(self, transport_id):
+    async def accept_transport(self, transport_id, trace=None):
         """
         Sends a message to a transport agent to accept a travel proposal.
         Uses the REQUEST_PROTOCOL and ACCEPT_PERFORMATIVE.
@@ -176,7 +193,9 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
             "dest": self.agent.customer_dest,
         }
         reply.body = json.dumps(content)
+        attach_trace(reply, trace)
         await self.send(reply)
+        self.agent.service_trace = trace
         self.agent.set_transport_assigned(str(transport_id))
         logger.info(
             "Agent[{}]: The agent accepted proposal from transport [{}]".format(
@@ -184,7 +203,7 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
             )
         )
 
-    async def refuse_transport(self, transport_id):
+    async def refuse_transport(self, transport_id, trace=None):
         """
         Sends a message to a transport agent to refuse a travel proposal.
         Uses the REQUEST_PROTOCOL and REFUSE_PERFORMATIVE.
@@ -203,6 +222,7 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
         }
         reply.body = json.dumps(content)
 
+        attach_trace(reply, trace)
         await self.send(reply)
         logger.info(
             "Agent[{}]: The agent refused proposal from transport [{}]".format(
@@ -210,7 +230,7 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
             )
         )
 
-    async def inform_transport(self, transport_id, status, data=None):
+    async def inform_transport(self, transport_id, status, data=None, trace=None):
         """
         Sends a message to a transport agent to inform it of a status update.
         Uses the REQUEST_PROTOCOL and INFORM_PERFORMATIVE.
@@ -228,12 +248,14 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
         reply.set_metadata("performative", INFORM_PERFORMATIVE)
         data["status"] = status
         reply.body = json.dumps(data)
+        attach_trace(reply, trace)
         await self.send(reply)
         #self.agent.transport_assigned = str(transport_id)
         if status != "CUSTOMER_IN_DEST":
             self.agent.set_transport_assigned(str(transport_id))
         else:
             self.agent.clear_transport_assigned()
+            self.agent.service_trace = None
         logger.info(
             "Agent[{}]: The agent informs the transport [{}]".format(
                 self.agent.name, transport_id
