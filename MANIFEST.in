@@ -6,6 +6,7 @@ include README.rst
 
 include requirements.txt
 include requirements_dev.txt
+include requirements-lock-win-py312.txt
 
 recursive-include simfleet/templates *.html
 recursive-include simfleet/templates/data *

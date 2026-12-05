@@ -19,7 +19,20 @@ with open("README.rst") as readme_file:
 with open("HISTORY.rst") as history_file:
     history = history_file.read()
 
+
 requirements = parse_requirements("requirements.txt")
+
+# Pin the validated Windows/Python 3.12 environment.
+windows_lock = parse_requirements(
+    "requirements-lock-win-py312.txt"
+)
+
+requirements += [
+    f'{requirement}; sys_platform == "win32" and python_version == "3.12"'
+    for requirement in windows_lock
+    if requirement not in requirements
+]
+
 
 setup_requirements = [
     "pytest-runner",
