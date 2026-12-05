@@ -293,6 +293,14 @@ class LogisticFleetManagerAgent(FleetManagerAgent):
         except Exception:
             pass
 
+    def is_operationally_available(self, presence):
+        """Check whether a transport is connected and ready."""
+        return (
+            presence is not None
+            and presence.type == PresenceType.AVAILABLE
+            and presence.show == PresenceShow.CHAT
+        )
+
 class LogisticFleetManagerStrategyBehaviour(StrategyBehaviour):
     """
     The FleetManagerStrategyBehaviour class defines the main strategy for coordinating customer and transport

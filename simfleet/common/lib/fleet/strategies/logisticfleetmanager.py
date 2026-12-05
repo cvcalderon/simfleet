@@ -79,7 +79,9 @@ class PresenceRequestBehaviour(LogisticFleetManagerStrategyBehaviour):
                 observation["exclusion_reason"] = "missing_presence"
                 continue
 
-            observation["availability"] = bool(self.agent._is_available(presence.type))
+            observation["availability"] = (
+                self.agent.is_operationally_available(presence)
+            )
             if not observation["availability"]:
                 observation["exclusion_reason"] = "unavailable"
                 continue

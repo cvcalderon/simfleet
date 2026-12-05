@@ -341,20 +341,25 @@ class TaxiAgent(TransportAgent):
                 "Invalid fleet manager JID for educational presence"
             )
 
-        presence_type = (
-            PresenceType.AVAILABLE if available
-            else PresenceType.UNAVAILABLE
-        )
+        presence_type = PresenceType.AVAILABLE
 
         show = (
             PresenceShow.CHAT if available
-            else PresenceShow.NONE
+            else PresenceShow.DND
         )
 
         self.presence.set_presence(
             presence_type=presence_type,
             show=show,
             status=str(self.status_info),
+        )
+
+        self.client.send_presence(
+            pto=manager,
+            ptype=presence_type.value,
+            pshow=show.value,
+            pstatus=str(self.status_info),
+            ppriority="0",
         )
 
         logger.info(

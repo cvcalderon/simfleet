@@ -571,7 +571,7 @@ class SimulatorAgent(Agent):
                 pending.append("{}: missing_presence".format(jid))
                 continue
 
-            if not manager._is_available(presence.type):
+            if not manager.is_operationally_available(presence):
                 pending.append("{}: unavailable".format(jid))
                 continue
 
