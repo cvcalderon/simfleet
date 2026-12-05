@@ -1,5 +1,5 @@
 Click>=6.0
-spade>=4.0.1
+spade==4.1.4
 pandas>=0.25.3
 tabulate>=0.8.2
 openpyxl>=2.4.9
@@ -9,3 +9,7 @@ requests>=2.19.1
 geopy>=1.17.0
 XlsxWriter>=1.1.2
 loguru>=0.3.2
+aiohttp>=3.10.4
+Faker
+rich>=13.9.4
+
