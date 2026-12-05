@@ -36,27 +36,19 @@ class StrategyBehaviour(CyclicBehaviour, metaclass=ABCMeta):
 
 class FSMSimfleetBehaviour(FSMBehaviour):
     """
-    Combines the features of StrategyBehaviour and FSMBehaviour to allow FSM-based strategies
-    to share common event handling for their lifecycle.
+    Base FSM strategy with common lifecycle
+    event handling.
     """
 
     async def on_start(self) -> None:
-        """
-        Called when the behaviour is started. Emits an initial event for statistics.
-        """
         self.agent.events_store.emit(
             event_type="initial_event",
             details={}
         )
-        await super().on_start()
 
     async def on_end(self) -> None:
-        """
-        Called when the behaviour ends. Emits a final event for statistics.
-        """
         self.agent.events_store.emit(
             event_type="final_event",
             details={}
         )
-        await super().on_end()
 
