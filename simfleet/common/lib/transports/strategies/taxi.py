@@ -1,8 +1,10 @@
 import json
 import asyncio
+from uuid import uuid4
 
 from loguru import logger
 from simfleet.utils.abstractstrategies import FSMSimfleetBehaviour
+from simfleet.utils.servicetrace import bare_jid, correlate_trace
 
 from simfleet.common.lib.transports.models.taxi import TaxiStrategyBehaviour
 from simfleet.communications.protocol import (
@@ -28,6 +30,43 @@ from simfleet.utils.status import TRANSPORT_WAITING, TRANSPORT_WAITING_FOR_APPRO
 #                                                              #
 ################################################################
 
+def _correlate_service(agent, message, customer_id):
+    if not agent.educational_workload:
+        return
+
+    agent.service_trace = correlate_trace(
+        getattr(agent, "service_trace", None), message, customer_id,
+        agent.jid, "customer_id"
+    )
+    if agent.service_trace["correlation_issues"]:
+        logger.warning(
+            "Agent[{}]: Incomplete service trace: {}".format(
+                agent.name, agent.service_trace["correlation_issues"]
+            )
+        )
+
+
+def _service_details(agent):
+    if not agent.educational_workload:
+        return {}
+    trace = getattr(agent, "service_trace", None)
+    if trace is None:
+        trace = {
+            "customer_id": None, "transport_id": bare_jid(agent.jid),
+            "request_id": None, "decision_id": None, "assignment_id": None,
+            "correlation_issues": ["no_correlatable_assignment"],
+        }
+    return {**trace, "actor": "transport"}
+
+
+def _record_cancellation(agent, reason):
+    if agent.educational_workload:
+        agent.events_store.emit(
+            event_type="assignment_cancelled",
+            details={**_service_details(agent), "reason": reason, "terminal": None}
+        )
+
+
 class ElectricTaxiWaitingState(TaxiStrategyBehaviour):
     """
         Represents the 'Waiting' state for the electric taxi. The taxi is waiting to receive a transport request.
@@ -39,6 +78,18 @@ class ElectricTaxiWaitingState(TaxiStrategyBehaviour):
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_WAITING
+
+        if self.agent.educational_workload:
+            self.agent.service_trace = None
+
+        # Release the educational taxi only after the service has been
+        # confirmed or recovered and the FSM has returned to Waiting.
+        if (self.agent.educational_workload
+                and not self.agent.educational_available):
+            await self.agent.update_presence_info(
+                type="available", status=str(self.agent.status_info)
+            )
+
         #logger.debug("Agent[{}]: in Transport Waiting State".format(self.agent.jid))
 
     async def run(self):
@@ -51,21 +102,59 @@ class ElectricTaxiWaitingState(TaxiStrategyBehaviour):
         performative = msg.get_metadata("performative")
         if performative == REQUEST_PERFORMATIVE:
 
+            details = {}
+            if self.agent.educational_workload:
+                request_id = msg.get_metadata("request_id")
+                decision_id = msg.get_metadata("decision_id")
+
+                # Missing identifiers must remain missing.
+                if not isinstance(request_id, str) or not request_id.strip():
+                    request_id = None
+                if not isinstance(decision_id, str) or not decision_id.strip():
+                    decision_id = None
+
+                details = {
+                    "customer_id": str(content["customer_id"]).split("/", 1)[0],
+                    "transport_id": str(self.agent.jid).split("/", 1)[0],
+                    "request_id": request_id,
+                    "decision_id": decision_id,
+                    "assignment_id": uuid4().hex,
+                    "correlation_issues": [
+                        "missing_{}".format(key)
+                        for key, value in (("request_id", request_id),
+                                           ("decision_id", decision_id))
+                        if value is None
+                    ]
+                }
+                self.agent.service_trace = details
+                if details["correlation_issues"]:
+                    logger.warning(
+                        "Agent[{}]: Incomplete request trace: {}".format(
+                            self.agent.name, details["correlation_issues"]
+                        )
+                    )
+
             # New statistics
             # Event 1: Customer Request Reception
             self.agent.events_store.emit(
                 event_type="customer_request_reception",
-                details={}
+                details=details
             )
 
-            # New statistics
-            # Event 2: Transport Offer
-            self.agent.events_store.emit(
-                event_type="transport_offer",
-                details={}
-            )
+            # Preserve the historical offer event before send.
+            if not self.agent.educational_workload:
+                self.agent.events_store.emit(
+                    event_type="transport_offer",
+                    details={}
+                )
 
             await self.send_proposal(content["customer_id"], {})
+
+            if self.agent.educational_workload:
+                self.agent.events_store.emit(
+                    event_type="transport_offer",
+                    details=details
+                )
             self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
             return
 
@@ -98,6 +187,9 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
         content = json.loads(msg.body)
         performative = msg.get_metadata("performative")
         if performative == ACCEPT_PERFORMATIVE:
+            _correlate_service(
+                self.agent, msg, content.get("customer_id") if isinstance(content, dict) else None
+            )
             # Handle acceptance by the customer or station
             try:
                 logger.debug(
@@ -110,14 +202,19 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                 # Event 3: Transport Offer Acceptance
                 self.agent.events_store.emit(
                     event_type="transport_offer_acceptance",
-                    details={}
+                    details=_service_details(self.agent)
                 )
 
                 await self.inform_customer(
                     customer_id=content["customer_id"], status=TRANSPORT_MOVING_TO_CUSTOMER
                 )
 
-                await self.agent.add_assigned_taxicustomer(
+               # await self.agent.add_assigned_taxicustomer(
+               #     customer_id=content["customer_id"],
+               #     origin=content["origin"], dest=content["dest"]
+               # )
+
+                await self.assigned_taxicustomer(
                     customer_id=content["customer_id"],
                     origin=content["origin"], dest=content["dest"]
                 )
@@ -131,10 +228,10 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                 # Event 4: Travel to Pickup
                 self.agent.events_store.emit(
                     event_type="travel_to_pickup",
-                    details={"distance": distance, "duration": duration}
+                    details={**_service_details(self.agent), "distance": distance, "duration": duration}
                 )
 
-                await self.agent.move_to(content["origin"])
+                await self.move_for_service(content["origin"], "pickup")
 
                 self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
                 self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
@@ -146,12 +243,15 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                         self.agent.name, content["customer_id"]
                     )
                 )
+                await self.recover_workload_service(reason="path_request_failed")
+                _record_cancellation(self.agent, "path_request_failed")
                 await self.cancel_proposal(content["customer_id"])
                 self.set_next_state(TRANSPORT_WAITING)
                 return
 
             except AlreadyInDestination:
 
+                await self.complete_service_movement()
                 await self.inform_customer(
                     customer_id=content["customer_id"], status=TRANSPORT_IN_CUSTOMER_PLACE
                 )
@@ -162,11 +262,19 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                 logger.error(
                     "Unexpected error in agent [{}]: {}".format(self.agent.name, e)
                 )
+                await self.recover_workload_service(reason="unexpected_error")
+                _record_cancellation(self.agent, "unexpected_error")
                 await self.cancel_proposal(content["customer_id"])
                 self.set_next_state(TRANSPORT_WAITING)
                 return
 
         elif performative == REFUSE_PERFORMATIVE:
+            _correlate_service(
+                self.agent, msg,
+                content.get("customer_id", getattr(msg, "sender", None))
+                if isinstance(content, dict) else getattr(msg, "sender", None)
+            )
+            _record_cancellation(self.agent, "proposal_refused")
             logger.debug(
                 "Agent[{}]: The agent got refusal from customer/station".format(self.agent.name)
             )
@@ -211,6 +319,9 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                         logger.debug(
                             "Agent[{}]: The agent got refusal from customer/station".format(self.agent.name)
                         )
+                        _correlate_service(self.agent, msg, customer_id)
+                        await self.recover_workload_service(reason="pickup_refused")
+                        _record_cancellation(self.agent, "pickup_refused")
                         self.agent.status = TRANSPORT_WAITING
                         self.set_next_state(TRANSPORT_WAITING)
                         return
@@ -223,6 +334,7 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                         self.agent.agent_id, self.agent.status
                     )
                 )
+                await self.complete_service_movement()
                 await self.inform_customer(
                     customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE
                 )
@@ -236,12 +348,15 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                     self.agent.name, customer_id
                 )
             )
+            await self.recover_workload_service(reason="path_request_failed")
+            _record_cancellation(self.agent, "path_request_failed")
             await self.cancel_proposal(customer_id)
             self.agent.status = TRANSPORT_WAITING
             self.set_next_state(TRANSPORT_WAITING)
             return
         except AlreadyInDestination:
 
+            await self.complete_service_movement()
             await self.inform_customer(
                 customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE
             )
@@ -252,6 +367,8 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
             logger.error(
                 "Unexpected error in transport [{}]: {}".format(self.agent.name, e)
             )
+            await self.recover_workload_service(reason="unexpected_error")
+            _record_cancellation(self.agent, "unexpected_error")
             await self.cancel_proposal(customer_id)
             self.agent.status = TRANSPORT_WAITING
             self.set_next_state(TRANSPORT_WAITING)
@@ -291,6 +408,7 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                     customers = self.get("assigned_customer")
                     customer_id = next(iter(customers.items()))[0]
                     dest = next(iter(customers.items()))[1]["destination"]
+                    _correlate_service(self.agent, msg, customer_id)
 
                     try:
                         logger.debug(
@@ -300,7 +418,9 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                         self.agent.add_customer_in_transport(
                             customer_id=customer_id, dest=dest
                         )
-                        await self.agent.remove_assigned_taxicustomer()
+                        #await self.agent.remove_assigned_taxicustomer()
+
+                        await self.unassigned_taxicustomer()
 
                         logger.info(
                             "Agent[{}]: The agent on route to [{}] destination.".format(self.agent.name, customer_id)
@@ -310,7 +430,7 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                         # Event 5: Customer Pickup
                         self.agent.events_store.emit(
                             event_type="customer_pickup",
-                            details={},
+                            details=_service_details(self.agent),
                         )
 
                         # New statistics - TESTING
@@ -318,31 +438,53 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                             self.agent.get("current_pos"), dest
                         )
 
-                        await self.agent.move_to(dest)
+                        await self.move_for_service(dest, "delivery")
 
                         # New statistics
                         # Event 6: Travel to destination
                         self.agent.events_store.emit(
                             event_type="travel_to_destination",
-                            details={"distance": distance},
+                            details={**_service_details(self.agent), "distance": distance},
                         )
 
                         self.agent.status = TRANSPORT_MOVING_TO_DESTINATION
                         self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION)
 
                     except PathRequestException:
+                        await self.recover_workload_service(reason="path_request_failed")
+                        _record_cancellation(self.agent, "path_request_failed")
                         await self.cancel_customer(customer_id=customer_id)
                         self.agent.status = TRANSPORT_WAITING
                         self.set_next_state(TRANSPORT_WAITING)
                     except AlreadyInDestination:
+                        if self.agent.educational_workload:
+                            await self.complete_service_movement()
+                            self.agent.events_store.emit(
+                                event_type="trip_completion",
+                                details=_service_details(self.agent),
+                            )
+                            await self.inform_customer(
+                                customer_id=customer_id, status=CUSTOMER_IN_DEST
+                            )
+                            self.agent.status = TRANSPORT_ARRIVED_AT_DESTINATION
                         self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
 
                     except Exception as e:
                         logger.error(
                             "Unexpected error in transport [{}]: {}".format(self.agent.name, e)
                         )
+                        if self.agent.educational_workload:
+                            await self.recover_workload_service(reason="unexpected_error")
+                            _record_cancellation(self.agent, "unexpected_error")
+                            await self.cancel_customer(customer_id=customer_id)
+                            self.agent.status = TRANSPORT_WAITING
+                            self.set_next_state(TRANSPORT_WAITING)
 
         elif performative == CANCEL_PERFORMATIVE:
+            customers = self.get("assigned_customer")
+            _correlate_service(self.agent, msg, next(iter(customers), None))
+            await self.recover_workload_service(reason="customer_cancelled")
+            _record_cancellation(self.agent, "customer_cancelled")
             self.agent.status = TRANSPORT_WAITING
             self.set_next_state(TRANSPORT_WAITING)
             return
@@ -382,11 +524,13 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
                     )
                 )
 
+                await self.complete_service_movement()
+
                 # New statistics
                 # Event 6: Trip completion
                 self.agent.events_store.emit(
                     event_type="trip_completion",
-                    details={},
+                    details=_service_details(self.agent),
                 )
 
                 await self.inform_customer(
@@ -401,17 +545,20 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
                     self.agent.name, customer_id
                 )
             )
+            await self.recover_workload_service(reason="path_request_failed")
+            _record_cancellation(self.agent, "path_request_failed")
             await self.cancel_proposal(customer_id)
             self.agent.status = TRANSPORT_WAITING
             self.set_next_state(TRANSPORT_WAITING)
             return
         except AlreadyInDestination:
 
+            await self.complete_service_movement()
             # New statistics
             # Event 6: Trip completion
             self.agent.events_store.emit(
                 event_type="trip_completion",
-                details={},
+                details=_service_details(self.agent),
             )
 
             await self.inform_customer(
@@ -424,6 +571,8 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
             logger.error(
                 "Unexpected error in transport [{}]: {}".format(self.agent.name, e)
             )
+            await self.recover_workload_service(reason="unexpected_error")
+            _record_cancellation(self.agent, "unexpected_error")
             await self.cancel_proposal(customer_id)
             self.agent.status = TRANSPORT_WAITING
             self.set_next_state(TRANSPORT_WAITING)
@@ -462,7 +611,14 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
 
                     if status == CUSTOMER_IN_DEST:
 
+                        _correlate_service(self.agent, msg, customer_id)
                         self.agent.remove_customer_in_transport(customer_id)
+                        if self.agent.educational_workload:
+                            self.agent.events_store.emit(
+                                event_type="service_confirmed",
+                                details={**_service_details(self.agent),
+                                         "workload_s": self.agent.accumulated_workload_s}
+                            )
                         logger.debug(
                             "Agent[{}]: The agent has dropped the customer [{}] in destination.".format(
                                 self.agent.agent_id, customer_id
@@ -473,6 +629,9 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
                         return
 
             elif performative == CANCEL_PERFORMATIVE:
+                _correlate_service(self.agent, msg, customer_id)
+                await self.recover_workload_service(reason="customer_cancelled")
+                _record_cancellation(self.agent, "customer_cancelled")
                 self.agent.status = TRANSPORT_WAITING
                 self.set_next_state(TRANSPORT_WAITING)
                 return
