@@ -20,6 +20,8 @@ from simfleet.communications.protocol import (
     REFUSE_PERFORMATIVE
 )
 
+from simfleet.utils.presenceutils import presence_bare_jid
+
 from simfleet.utils.helpers import AlreadyInDestination
 
 class VehicleAgent(MovableMixin, GeoLocatedAgent):
@@ -142,61 +144,158 @@ class RegistrationBehaviour(CyclicBehaviour):
         logger.debug("Strategy {} started in transport".format(type(self).__name__))
 
     async def send_registration(self):
-        """
-        Send a ``spade.message.Message`` with a proposal to manager to register.
-        """
+        """Send a registration request to the fleet manager."""
+
         logger.debug(
             "Agent[{}]: The agent sent proposal to register to manager [{}]".format(
-                self.agent.name, self.agent.fleetmanager_id
+                self.agent.name,
+                self.agent.fleetmanager_id
             )
         )
+
+        jid = str(self.agent.jid)
+        manager = str(self.agent.fleetmanager_id)
+
+        if getattr(self.agent, "educational_workload", False):
+
+            jid = presence_bare_jid(self.agent.jid)
+
+            manager = presence_bare_jid(
+                self.agent.fleetmanager_id
+            )
+
+            if jid is None or manager is None:
+                raise ValueError(
+                    "Invalid educational registration JID"
+                )
+
         content = {
             "name": self.agent.name,
-            "jid": str(self.agent.jid),
+            "jid": jid,
             "fleet_type": self.agent.fleet_type,
         }
+
         msg = Message()
-        msg.to = str(self.agent.fleetmanager_id)
-        msg.set_metadata("protocol", REGISTER_PROTOCOL)
-        msg.set_metadata("performative", REQUEST_PERFORMATIVE)
+
+        msg.to = manager
+
+        msg.set_metadata(
+            "protocol", REGISTER_PROTOCOL
+        )
+
+        msg.set_metadata(
+            "performative", REQUEST_PERFORMATIVE
+        )
+
         msg.body = json.dumps(content)
+
         await self.send(msg)
 
     async def run(self):
 
-        logger.warning(
-            "Agent[{}]: DEBBUG - Registe: [{}].".format(
-                self.agent.name, self.agent.registration
-            )
-        )
-
         try:
-            if not self.agent.registration and self.agent.fleetmanager_id != None:
+
+            if (
+                    not self.agent.registration
+                    and self.agent.fleetmanager_id is not None
+            ):
                 await self.send_registration()
+
             msg = await self.receive(timeout=10)
-            if msg:
-                performative = msg.get_metadata("performative")
-                if performative == ACCEPT_PERFORMATIVE:
-                    content = json.loads(msg.body)
-                    self.agent.set_registration(True, content)
-                    self.agent.ready = True
-                    logger.info(
-                        "Agent[{}]: Registration in the fleet manager [{}] accepted.".format(
-                            self.agent.name, self.agent.fleetmanager_id
+
+            if not msg:
+                return
+
+            performative = msg.get_metadata("performative")
+
+            educational = getattr(
+                self.agent,
+                "educational_workload",
+                False
+            )
+
+            if educational:
+
+                expected = presence_bare_jid(
+                    self.agent.fleetmanager_id
+                )
+
+                if (
+                        expected is None
+                        or presence_bare_jid(msg.sender) != expected
+                ):
+                    logger.warning(
+                        "Agent[{}]: Ignoring registration reply from {}".format(
+                            self.agent.name,
+                            msg.sender
                         )
                     )
-                    self.kill(exit_code="Fleet Registration Accepted")
-                elif performative == REFUSE_PERFORMATIVE:
-                    logger.warning(
-                        "Registration in the fleet manager was rejected (check fleet type)."
+
+                    return
+
+            if performative == ACCEPT_PERFORMATIVE:
+
+                content = json.loads(msg.body)
+
+                if educational:
+
+                    if (
+                            not isinstance(content, dict)
+                            or "icon" not in content
+                            or content.get("fleet_type") != self.agent.fleet_type
+                    ):
+                        raise ValueError(
+                            "Invalid registration acceptance"
+                        )
+
+                self.agent.set_registration(True, content)
+
+                if educational:
+
+                    try:
+
+                        self.agent.start_registered_presence()
+
+                    except Exception:
+
+                        self.agent.set_registration(False)
+                        self.agent.ready = False
+
+                        raise
+
+                self.agent.ready = True
+
+                logger.info(
+                    "Agent[{}]: Registration in the fleet manager [{}] accepted.".format(
+                        self.agent.name,
+                        self.agent.fleetmanager_id
                     )
-                    self.kill(exit_code="Fleet Registration Rejected")
+                )
+
+                self.kill(
+                    exit_code="Fleet Registration Accepted"
+                )
+
+            elif performative == REFUSE_PERFORMATIVE:
+
+                logger.warning(
+                    "Registration in the fleet manager was rejected (check fleet type)."
+                )
+
+                self.kill(
+                    exit_code="Fleet Registration Rejected"
+                )
+
         except CancelledError:
+
             logger.debug("Cancelling async tasks...")
+
         except Exception as e:
+
             logger.error(
                 "EXCEPTION in RegisterBehaviour of agent [{}]: {}".format(
-                    self.agent.name, e
+                    self.agent.name,
+                    e
                 )
             )
 
