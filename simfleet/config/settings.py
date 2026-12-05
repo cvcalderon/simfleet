@@ -109,8 +109,7 @@ class SimfleetConfig(object):
             "fleetmanager_passwd", "fleetmanager_passwd"
         )
         self.__config["route_host"] = self.__config.get(
-            #"route_host", "http://router.project-osrm.org/"
-            "route_host", "http://osrm.gti-ia.upv.es/"
+            "route_host", "http://router.project-osrm.org/"
         )
         self.__config["route_name"] = self.__config.get("route_name", "route")
         self.__config["route_password"] = self.__config.get(

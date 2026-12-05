@@ -5,6 +5,8 @@ import time
 import uuid
 
 import aiohttp
+from aiohttp.resolver import ThreadedResolver
+from aiohttp import ClientTimeout
 from loguru import logger
 from spade.behaviour import OneShotBehaviour
 from spade.message import Message
@@ -12,13 +14,35 @@ from spade.template import Template
 
 from simfleet.utils.helpers import distance_in_meters, kmh_to_ms
 
+def normalize_osrm_profile(profile: str):
+    """
+    Normaliza nombres de perfil para el proxy OSRM.
+
+    Acepta aliases comunes para no romper compatibilidad:
+    - car -> driving
+    - bicycle -> bike
+    - walk / walking -> foot
+    """
+    profile = (profile or "driving").strip().lower()
+
+    aliases = {
+        "car": "driving",
+        "driving": "driving",
+        "bike": "bike",
+        "bicycle": "bike",
+        "foot": "foot",
+        "walk": "foot",
+        "walking": "foot",
+    }
+
+    return aliases.get(profile, "driving")
 
 class RequestRouteBehaviour(OneShotBehaviour):
     """
     A one-shot behaviour that is executed to request for a new route to the route agent.
     """
 
-    def __init__(self, msg: Message, origin: list, destination: list, route_host: str):
+    def __init__(self, msg: Message, origin: list, destination: list, route_host: str, route_profile: str = "driving"):
         """
         Behaviour to request a route to a route agent
         Args:
@@ -31,6 +55,7 @@ class RequestRouteBehaviour(OneShotBehaviour):
         self.destination = destination
         self._msg = msg
         self.route_host = route_host
+        self.route_profile = normalize_osrm_profile(route_profile)
         self.result = {"path": None, "distance": None, "duration": None}
         super().__init__()
 
@@ -38,7 +63,7 @@ class RequestRouteBehaviour(OneShotBehaviour):
         try:
             response_time = time.time()
             path, distance, duration = await request_route_to_server(
-                self.origin, self.destination, self.route_host
+                self.origin, self.destination, self.route_host, self.route_profile
             )
             response_time = time.time() - response_time
             if path is None:
@@ -68,7 +93,7 @@ class RequestRouteBehaviour(OneShotBehaviour):
             )
 
 
-async def request_path(agent, origin, destination, route_host):
+async def request_path(agent, origin, destination, route_host, route_profile="driving"):
     """
     Sends a message to the RouteAgent to request a path
 
@@ -98,7 +123,7 @@ async def request_path(agent, origin, destination, route_host):
     msg.thread = str(uuid.uuid4()).replace("-", "")
     template = Template()
     template.thread = msg.thread
-    behav = RequestRouteBehaviour(msg, origin, destination, route_host)
+    behav = RequestRouteBehaviour(msg, origin, destination, route_host, route_profile=route_profile)
     agent.add_behaviour(behav, template)
 
     while not behav.is_killed():
@@ -182,39 +207,47 @@ def avg(array):
     )
 
 
-async def request_route_to_server(
-    origin, destination, route_host="http://router.project-osrm.org/"
-):
-    """
-    Queries the OSRM for a path.
-
-    Args:
-        origin (list): origin coordinate (longitude, latitude)
-        destination (list): target coordinate (longitude, latitude)
-        route_host (string): route to host server of OSRM service
-
-    Returns:
-        list, float, float = the path, the distance of the path and the estimated duration
-    """
+async def request_route_to_server(origin, destination, route_host="https://router.project-osrm.org/", route_profile="driving"):
     try:
+        route_host = (route_host or "").strip()
+        if not route_host.endswith("/"):
+            route_host += "/"
+
+        route_profile = normalize_osrm_profile(route_profile)
 
         url = (
-            route_host
-            + "route/v1/car/{src1},{src2};{dest1},{dest2}?geometries=geojson&overview=full"
+                route_host
+                + "route/v1/{profile}/{lon1},{lat1};{lon2},{lat2}?geometries=geojson&overview=full"
         )
-        src1, src2, dest1, dest2 = origin[1], origin[0], destination[1], destination[0]
-        url = url.format(src1=src1, src2=src2, dest1=dest1, dest2=dest2)
 
-        async with aiohttp.ClientSession() as session:
+        # OJO: en tu URL estás usando lon,lat. En tus logs se ve correcto.
+        lon1, lat1 = origin[1], origin[0]
+        lon2, lat2 = destination[1], destination[0]
+        url = url.format(profile=route_profile, lon1=lon1, lat1=lat1, lon2=lon2, lat2=lat2)
+
+        timeout = ClientTimeout(total=15)
+        connector = aiohttp.TCPConnector(resolver=ThreadedResolver())  # <-- FIX DNS en Windows
+
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             async with session.get(url) as response:
-                result = await response.json()
+                text = await response.text()
+                if response.status != 200:
+                    logger.error(
+                        f"OSRM profile={route_profile} status={response.status} body={text[:300]}"
+                    )
+                    return None, None, None
+                result = json.loads(text)
 
         path = result["routes"][0]["geometry"]["coordinates"]
-        path = [[point[1], point[0]] for point in path]
+        path = [[p[1], p[0]] for p in path]  # [[lat, lon],...]
         duration = result["routes"][0]["duration"]
         distance = result["routes"][0]["distance"]
+
         if path[-1] != destination:
             path.append(destination)
+
         return path, distance, duration
-    except Exception as e:
+
+    except Exception:
+        logger.exception("Exception in request_route_to_server")
         return None, None, None

@@ -31,6 +31,9 @@ class MovableMixin:
         self.set("speed_in_kmh", None)
         self.dest = None
 
+        #OSRM profile
+        self.osrm_profile = None
+
         self.distances = []
         self.durations = []
 
@@ -97,7 +100,7 @@ class MovableMixin:
             >>> print(duration)
             3.24
         """
-        return await request_path(self, origin, destination, self.route_host)
+        return await request_path(self, origin, destination, self.route_host, self.osrm_profile)
 
 
     async def step(self):
@@ -131,6 +134,10 @@ class MovableMixin:
             speed_in_kmh (float): the speed of the transport in km per hour
         """
         self.set("speed_in_kmh", speed_in_kmh)
+
+    def set_osrm_profile(self, profile="driving"):
+        self.osrm_profile = profile
+
 
 
 class MovingBehaviour(PeriodicBehaviour):
