@@ -28,6 +28,7 @@ from simfleet.utils.routing import request_path as async_request_path
 from simfleet.config.settings import set_default_strategies, set_default_metrics
 
 from simfleet.utils.statistics import Log
+from simfleet.utils.presenceutils import presence_bare_jid
 
 from simfleet.communications.protocol import (
     REQUEST_PERFORMATIVE,
@@ -75,6 +76,8 @@ class SimulatorAgent(Agent):
 
         self.simulation_mutex = threading.Lock()
         self.simulation_running = False
+        self._startup_in_progress = False
+        self.startup_error = None
         self.simulation_time = None
         self.simulation_init_time = None
         self.kill_simulator = threading.Event()
@@ -164,6 +167,7 @@ class SimulatorAgent(Agent):
 
         self.add_behaviour(CoordinationBehaviour(), template)
 
+
     async def load_scenario(self):
         """
         Load the information from the preloaded scenario through the SimfleetConfig class
@@ -178,11 +182,13 @@ class SimulatorAgent(Agent):
                 if "password" in manager
                 else faker_factory.password()
             )
+            class_ = manager["class"]
             fleet_type = manager["fleet_type"]
             strategy = manager.get("strategy")
             icon = manager.get("icon")
             agent = self.create_fleetmanager_agent(
-                name, password, fleet_type=fleet_type, strategy=strategy
+                name, password, class_, fleet_type=fleet_type, strategy=strategy,
+                optional=manager.get("optional")
             )
 
             self.set_icon(agent, icon, default=fleet_type)
@@ -268,6 +274,7 @@ class SimulatorAgent(Agent):
             class_ = transport["class"]
             fleet_type = transport["fleet_type"]
             service = transport.get("service")
+            profile = transport.get("osrm_profile")
             strategy = transport.get("strategy")
             position = transport.get("position")
             autonomy = transport.get("autonomy")
@@ -291,6 +298,7 @@ class SimulatorAgent(Agent):
                 strategy=strategy,
                 position=position,
                 service=service,
+                profile=profile,
                 autonomy=autonomy,
                 current_autonomy=current_autonomy,
                 speed=speed,
@@ -495,9 +503,11 @@ class SimulatorAgent(Agent):
         Returns:
             bool: whether the simulation is finished or not.
         """
+        if self.stopped or self.startup_error is not None:
+            return True
         if self.config.max_time is None:
             return False
-        return self.time_is_out() or self.stopped
+        return self.time_is_out()
 
     def time_is_out(self):
         """
@@ -508,72 +518,173 @@ class SimulatorAgent(Agent):
         """
         return self.get_simulation_time() > self.config.max_time
 
+    def educational_startup_pending(self):
+        """Return pending dependencies for the educational startup barrier."""
+        managers = {
+            presence_bare_jid(manager.jid): manager
+            for manager in self.manager_agents.values()
+            if callable(getattr(manager, "uses_registered_presence", None))
+            and manager.uses_registered_presence()
+        }
+        if not managers:
+            if any(
+                (spec.get("optional") or {}).get("educational_workload", False)
+                for spec in self.config["transports"]
+            ):
+                return ["missing_educational_manager"]
+            return []
+
+        pending = []
+        for jid, manager in managers.items():
+            if not manager.registration:
+                pending.append("{}: directory_registration".format(jid))
+
+        for spec in self.config["transports"]:
+            if spec.get("delay") is not None:
+                continue
+
+            transport = self.transport_agents.get(spec["name"])
+            if transport is None:
+                pending.append("{}: missing_agent".format(spec["name"]))
+                continue
+
+            manager_jid = presence_bare_jid(
+                getattr(transport, "fleetmanager_id", None)
+            )
+            manager = managers.get(manager_jid)
+            if manager is None:
+                if getattr(transport, "educational_workload", False):
+                    pending.append("{}: missing_educational_manager".format(transport.name))
+                continue
+
+            jid = presence_bare_jid(transport.jid)
+            if not (transport.is_launched and transport.registration and transport.ready):
+                pending.append("{}: transport_registration".format(jid))
+                continue
+
+            if jid not in manager.registered_presence_jids():
+                pending.append("{}: missing_fleet_registry".format(jid))
+                continue
+
+            presence = manager.get_resource_presence(jid)
+            if presence is None:
+                pending.append("{}: missing_presence".format(jid))
+                continue
+
+            if not manager._is_available(presence.type):
+                pending.append("{}: unavailable".format(jid))
+                continue
+
+            if not getattr(transport, "educational_workload", False):
+                pending.append("{}: incompatible_presence_contract".format(jid))
+                continue
+
+            expected = transport.get_presence_status()
+            position, counter, speed, workload = expected
+            policy = manager.strategy
+            if not (
+                policy.valid_position(position)
+                and type(counter) is int and counter >= 0
+                and policy.valid_number(speed) and speed > 0
+                and policy.valid_number(workload) and workload >= 0
+            ):
+                pending.append("{}: invalid_initial_state".format(jid))
+                continue
+
+            if presence.status != str(expected):
+                pending.append("{}: invalid_or_stale_initial_presence".format(jid))
+
+        return pending
+
+    async def wait_for_educational_startup(self, timeout=30.0):
+        """Wait for the actual initial presence without advancing simulation time."""
+        deadline = time.monotonic() + timeout
+        previous = None
+
+        while True:
+            if self.stopped or self.kill_simulator.is_set():
+                return False
+
+            pending = self.educational_startup_pending()
+            if not pending:
+                return True
+
+            if pending != previous:
+                logger.info("Startup pending: {}".format(", ".join(pending)))
+                previous = pending
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    "Educational startup timeout: {}".format(", ".join(pending))
+                )
+
+            await asyncio.sleep(min(0.2, remaining))
+
     def run(self):
-        """
-        Starts the simulation
-        """
+        """Start the simulator once its educational dependencies are ready."""
+        if self.simulation_running or self._startup_in_progress or self.stopped:
+            return
+
+        self._startup_in_progress = True
+        self.kill_simulator.clear()
 
         class RunBehaviour(OneShotBehaviour):
             async def run(self):
-                #  self.clear_stopped_agents()
-                if not self.agent.simulation_running:
-                    self.agent.kill_simulator.clear()
-                    with self.agent.simulation_mutex:
-                        all_agents = (
-                            list(self.agent.manager_agents.values())
-                            + list(self.agent.station_agents.values())
-                            + list(self.agent.bus_stop_agents.values())
-                            + list(self.agent.transport_agents.values())
-                            + list(self.agent.vehicle_agents.values())
-                            + list(self.agent.customer_agents.values())
-                        )
+                sim = self.agent
+                try:
+                    # The manager strategy performs Directory registration.
+                    for manager in sim.manager_agents.values():
+                        manager.run_strategy()
 
-                        for manager in self.agent.manager_agents.values():
-                            manager.run_strategy()
-                            logger.debug(
-                                f"Running strategy {self.agent.default_strategies['fleetmanager']} to manager {manager.name}"
-                            )
-                        for station in self.agent.station_agents.values():
-                            station.run_strategy()
-                            logger.debug(
-                                f"Running strategy {self.agent.default_strategies['station']} to station {station.name}"
-                            )
-                        for transport in self.agent.transport_agents.values():
-                            transport.run_strategy()
-                            logger.debug(
-                                f"Running strategy {self.agent.default_strategies['transport']} to transport {transport.name}"
-                            )
-                        for vehicle in self.agent.vehicle_agents.values():
-                            vehicle.run_strategy()
-                            logger.debug(
-                                f"Running strategy {self.agent.default_strategies['vehicle']} to vehicle {vehicle.name}"
-                            )
-                        for customer in self.agent.customer_agents.values():
-                            customer.run_strategy()
-                            logger.debug(
-                                f"Running strategy {self.agent.default_strategies['customer']} to customer {customer.name}"
-                            )
-                        # for stop in self.agent.bus_stop_agents.values():
-                        #    stop.run_strategy()
-                        #    logger.debug(
-                        #        f"Running strategy {self.agent.default_strategies['stop']} to stop {stop.name}"
-                        #    )
+                    if not await sim.wait_for_educational_startup():
+                        sim.startup_error = sim.startup_error or "Startup cancelled"
+                        return
 
-                    self.agent.simulation_running = True
-                    self.agent.simulation_init_time = time.time()
+                    if sim.stopped or sim.kill_simulator.is_set():
+                        sim.startup_error = sim.startup_error or "Startup cancelled"
+                        return
 
-                    for delay in self.agent.delayed_launch_agents:
-                        agents = self.agent.delayed_launch_agents[delay]
-                        start_time = datetime.fromtimestamp(
-                            self.agent.simulation_init_time + delay
-                        )
-                        self.agent.add_behaviour(
-                            DelayedLaunchBehaviour(agents, start_at=start_time)
-                        )
+                    logger.info("Startup dependencies ready")
+
+                    with sim.simulation_mutex:
+                        for agents in (
+                            sim.station_agents,
+                            sim.transport_agents,
+                            sim.vehicle_agents,
+                            sim.customer_agents,
+                        ):
+                            for agent in agents.values():
+                                agent.run_strategy()
+
+                        sim.simulation_init_time = time.time()
+                        sim.simulation_running = True
+
+                        for delay, agents in sim.delayed_launch_agents.items():
+                            start_time = datetime.fromtimestamp(
+                                sim.simulation_init_time + delay
+                            )
+                            sim.add_behaviour(
+                                DelayedLaunchBehaviour(agents, start_at=start_time)
+                            )
 
                     logger.success("Simulation started.")
 
-        self.add_behaviour(RunBehaviour())
+                except Exception as exc:
+                    sim.startup_error = str(exc)
+                    sim.simulation_running = False
+                    sim.simulation_init_time = None
+                    sim.stopped = True
+                    logger.exception("Simulation startup failed: {}".format(exc))
+
+                finally:
+                    sim._startup_in_progress = False
+
+        try:
+            self.add_behaviour(RunBehaviour())
+        except Exception:
+            self._startup_in_progress = False
+            raise
 
     async def stop(self):
         """
@@ -583,6 +694,9 @@ class SimulatorAgent(Agent):
         #. Print stats.
         #. Stop fleetmanager agent.
         """
+        if self._startup_in_progress and not self.simulation_running:
+            self.startup_error = self.startup_error or "Startup cancelled"
+            self.stopped = True
         self.simulation_time = self.get_simulation_time()
         await self.directory_agent.stop()
 
@@ -596,7 +710,10 @@ class SimulatorAgent(Agent):
 
         await asyncio.gather(*coroutines)
 
-        await self.generate_metrics()
+        if self.startup_error is None:
+            await self.generate_metrics()
+        else:
+            logger.error("No educational results: {}".format(self.startup_error))
 
         await super().stop()
 
@@ -608,6 +725,17 @@ class SimulatorAgent(Agent):
 
         # Create a instance
         statistics = statistics()
+
+        set_context = getattr(statistics, "set_simulation_context", None)
+        if callable(set_context):
+            set_context(
+                config=self.config,
+                domain=self.jid.domain,
+                manager_agents=self.manager_agents,
+                transport_agents=self.transport_agents,
+                customer_agents=self.customer_agents,
+                simulation_time=self.simulation_time,
+            )
 
         the_log = self.events_log
 
@@ -1064,16 +1192,18 @@ class SimulatorAgent(Agent):
         await agent.start()
 
     def create_fleetmanager_agent(
-        self, name, password, fleet_type, strategy=None, icon=None
+        self, name, password, class_, fleet_type, strategy=None, icon=None, optional=None
     ):
         agent = FleetManagerFactory.create_agent(
             domain=self.jid.domain,
             name=name,
             password=password,
+            class_=class_,
             default_strategy=self.default_strategies["fleetmanager"],
             strategy=strategy,
             jid_directory=self.get_directory().jid,
             fleet_type=fleet_type,
+            optional=optional,
         )
         if self.simulation_running:
             agent.run_strategy()
@@ -1092,6 +1222,7 @@ class SimulatorAgent(Agent):
         fleet_type,
         position,
         service,
+        profile=None,
         strategy=None,
         autonomy=None,
         current_autonomy=None,
@@ -1115,6 +1246,7 @@ class SimulatorAgent(Agent):
             default_strategy=self.default_strategies["transport"],
             position=position,
             services=service,
+            profile=profile,
             autonomy=autonomy,
             current_autonomy=current_autonomy,
             speed=speed,

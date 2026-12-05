@@ -152,15 +152,17 @@ class FleetManagerFactory(Factory):
         logger.debug("Creating FleetManager agent: {}".format(jid))
 
         # Load and instantiate agent class
-        if type(class_) is str:
+        if class_ is None:
+            agent_class = FleetManagerAgent
+        elif isinstance(class_, str):
             agent_class = load_class(class_)
-            if optional is not None and not isinstance(optional, dict):
-                raise ValueError("FleetManager optional must be a dictionary")
-            agent = agent_class(jid, password, **(optional or {}))
         else:
-            raise Exception("The agent needs a class in path format.")
+            raise ValueError("The agent needs a class in path format.")
 
-        # agent = FleetManagerAgent(jid, password)
+        if optional is not None and not isinstance(optional, dict):
+            raise ValueError("FleetManager optional must be a dictionary")
+
+        agent = agent_class(jid, password, **(optional or {}))
         agent.set_id(name)
         agent.set_directory(jid_directory)
 
