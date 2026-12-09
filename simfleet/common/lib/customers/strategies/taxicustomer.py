@@ -19,7 +19,6 @@ from simfleet.utils.helpers import new_random_position
 from simfleet.utils.status import TRANSPORT_WAITING, TRANSPORT_MOVING_TO_CUSTOMER, TRANSPORT_IN_CUSTOMER_PLACE, CUSTOMER_WAITING, \
     CUSTOMER_IN_TRANSPORT, CUSTOMER_IN_DEST, CUSTOMER_ASSIGNED
 
-
 ################################################################
 #                                                              #
 #                       Customer Strategy                      #
@@ -544,7 +543,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
         )
         reply.body = json.dumps(content)
         await self.send(reply)
-        self.agent.set_transport_assigned(str(transport_id))
+        self.agent.set_taxi_transport_id(str(transport_id))
         logger.info(
             "Agent[{}]: The agent accepted proposal from transport [{}]".format(
                 self.agent.name, transport_id
@@ -585,9 +584,9 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
         reply.body = json.dumps(payload)
         await self.send(reply)
         if status != CUSTOMER_IN_DEST:
-            self.agent.set_transport_assigned(str(transport_id))
+            self.agent.set_taxi_transport_id(str(transport_id))
         else:
-            self.agent.clear_transport_assigned()
+            self.agent.clear_taxi_transport()
         logger.info(
             "Agent[{}]: The agent informs the transport [{}]".format(
                 self.agent.name, transport_id
@@ -677,7 +676,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                         )
                     )
                     return
-                if self.agent.transport_assigned == str(transport_id):
+                if self.agent.get_taxi_transport_id() == str(transport_id):
                     logger.warning(
                         "Agent[{}]: The agent received a CANCEL from Transport [{}].".format(
                             self.agent.name, transport_id
@@ -685,12 +684,12 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                     )
                     if content.get("terminal_status") == "failed":
                         if self.mark_service_failed(content.get("failure_reason")):
-                            self.agent.clear_transport_assigned()
+                            self.agent.clear_taxi_transport()
                             self.clear_service_context()
                             # A later cycle may start a new logical request with a new service_id.
                             self.agent.status = CUSTOMER_WAITING
                     elif self.reset_service_assignment():
-                        self.agent.clear_transport_assigned()
+                        self.agent.clear_taxi_transport()
                         self.agent.status = CUSTOMER_WAITING
                 return
 

@@ -4,8 +4,6 @@ from loguru import logger
 from spade.message import Message
 from spade.template import Template
 
-from simfleet.utils.helpers import new_random_position
-
 from simfleet.communications.protocol import (
     REQUEST_PROTOCOL,
     REQUEST_PERFORMATIVE,
@@ -13,17 +11,19 @@ from simfleet.communications.protocol import (
     REFUSE_PERFORMATIVE,
     INFORM_PERFORMATIVE,
 )
-
 from simfleet.common.agents.customer import CustomerAgent
+from simfleet.common.mixins.taxi import TaxiMixin
 from simfleet.utils.abstractstrategies import StrategyBehaviour
+from simfleet.utils.helpers import new_random_position
 
-class TaxiCustomerAgent(CustomerAgent):
+
+class TaxiCustomerAgent(TaxiMixin, CustomerAgent):
 
     """
     Customer model for on-demand taxi services.
 
-    TaxiCustomerAgent extends the common customer state with the transport
-    currently assigned to the active taxi service.
+    TaxiMixin provides the transient transport assignment for the active
+    taxi service.
 
     FleetManager discovery, customer destination, position updates, and
     generic travel handling remain responsibilities of CustomerAgent.
@@ -42,42 +42,6 @@ class TaxiCustomerAgent(CustomerAgent):
         """
         CustomerAgent.__init__(self, agentjid, password)
         self._init_taxi_state()
-
-    def _init_taxi_state(self):
-        """
-        Initialize state owned exclusively by the Taxi customer capability.
-
-        The helper is intentionally separate from ``__init__`` so
-        MultiModalCustomerAgent can initialize Taxi state without executing the
-        complete TaxiCustomerAgent constructor through multiple inheritance.
-        """
-        self.transport_assigned = None
-
-
-    def set_transport_assigned(self, transport_id):
-        """
-        Store the taxi transport assigned to the current service.
-
-        Args:
-            transport_id (str): Assigned transport JID.
-        """
-        self.transport_assigned = transport_id
-
-    def clear_transport_assigned(self):
-        """
-        Clear the taxi transport assigned to the current service.
-        """
-        self.transport_assigned = None
-
-    def reset_taxi_context(self):
-        """
-        Reset transient state owned by the completed Taxi service.
-
-        The generic customer destination, physical position, FleetManagers, and
-        accumulated metrics are intentionally not modified here.
-        """
-        self.clear_transport_assigned()
-
 
     def run_strategy(self):
         """
@@ -113,7 +77,7 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
 
     The behaviour also participates in multimodal orchestration. When the
     complete Taxi customer strategy terminates, ``on_end()`` invokes the
-    generic customer completion hook. Legacy TaxiCustomerAgent treats that
+    generic customer completion hook. Monomodal TaxiCustomerAgent treats that
     hook as a no-op, while MultiModalCustomerAgent converts it into explicit
     modal completion signalling.
     """
@@ -140,7 +104,7 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
         Taxi customer completion hook is then invoked so multimodal customers can
         notify their orchestration FSM that the current modal strategy has ended.
 
-        For legacy TaxiCustomerAgent instances, the completion hook remains a
+        For monomodal TaxiCustomerAgent instances, the completion hook remains a
         no-op.
         """
         await super().on_end()
@@ -225,7 +189,7 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
         }
         reply.body = json.dumps(content)
         await self.send(reply)
-        self.agent.set_transport_assigned(str(transport_id))
+        self.agent.set_taxi_transport_id(str(transport_id))
         logger.info(
             "Agent[{}]: The agent accepted proposal from transport [{}]".format(
                 self.agent.name, transport_id
@@ -288,11 +252,10 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
         data["status"] = status
         reply.body = json.dumps(data)
         await self.send(reply)
-        #self.agent.transport_assigned = str(transport_id)
         if status != "CUSTOMER_IN_DEST":
-            self.agent.set_transport_assigned(str(transport_id))
+            self.agent.set_taxi_transport_id(str(transport_id))
         else:
-            self.agent.clear_transport_assigned()
+            self.agent.clear_taxi_transport()
         logger.info(
             "Agent[{}]: The agent informs the transport [{}]".format(
                 self.agent.name, transport_id
@@ -311,3 +274,4 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
                 implemented.
         """
         raise NotImplementedError
+

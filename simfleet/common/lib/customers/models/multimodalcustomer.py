@@ -15,9 +15,8 @@ if TYPE_CHECKING:
 from simfleet.common.lib.customers.models.pedestrian import (
     PedestrianAgent,
 )
-from simfleet.common.lib.customers.models.taxicustomer import (
-    TaxiCustomerAgent,
-)
+from simfleet.common.mixins.taxi import TaxiMixin
+
 from simfleet.common.lib.customers.models.sharingcustomer import (
     SharingCustomerAgent,
 )
@@ -60,7 +59,7 @@ class DestinationStep:
 
 
 class MultiModalCustomerAgent(
-    TaxiCustomerAgent,
+    TaxiMixin,
     SharingCustomerAgent,
     StationSharingCustomerAgent,
     PublicTransportCustomerAgent,

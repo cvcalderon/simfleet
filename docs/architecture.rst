@@ -467,16 +467,10 @@ Retrieve the position of the nearest charging station.
 TaxiCustomerAgent
 -----------------
 
-The `TaxiCustomerAgent` class represents a customer in the taxi fleet simulation system. It inherits from `CustomerAgent`
-and provides additional functionalities that allow customers to request transport services, accept or reject proposals,
-and interact with fleet managers. This agent is key to simulating the experience of a passenger needing to navigate
-through a taxi system.
-
-.. figure:: images/architecture/taxicustomer-class.png
-    :align: center
-    :alt: TaxiCustomer
-
-    TaxiCustomer
+The ``TaxiCustomerAgent`` combines ``TaxiMixin`` and ``CustomerAgent``. The
+Mixin owns the transient assigned transport JID, while the base agent handles
+common customer infrastructure. Taxi negotiation belongs to the configured
+strategy in ``simfleet.common.lib.customers.strategies.taxicustomer``.
 
 **Main Methods**
 
@@ -485,8 +479,10 @@ through a taxi system.
 
     def set_fleetmanagers(self, fleetmanagers)
     def get_fleetmanagers(self)
-    def set_transport_assigned(self, transport_id)
-    def clear_transport_assigned(self)
+    def set_taxi_transport_id(self, transport_id)
+    def get_taxi_transport_id(self)
+    def clear_taxi_transport(self)
+    def reset_taxi_context(self)
 
 * ``set_fleetmanagers()``
 Stores the available fleet managers with whom the customer can interact.
@@ -494,11 +490,17 @@ Stores the available fleet managers with whom the customer can interact.
 * ``get_fleetmanagers()``
 Returns the list of fleet managers.
 
-* ``set_transport_assignment()``
+* ``set_taxi_transport_id()``
 Stores the transport the customer is currently interacting with.
 
-* ``clear_transport_assignment()``
+* ``get_taxi_transport_id()``
+Returns the assigned transport JID, or None.
+
+* ``clear_taxi_transport()``
 Clears the transport the customer is currently interacting with.
+
+* ``reset_taxi_context()``
+Resets only the Taxi capability state.
 
 
 

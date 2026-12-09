@@ -803,7 +803,7 @@ This is the code of the default customer strategy ``AcceptFirstRequestBehaviour`
                         await self.refuse_transport(transport_id)
 
                 elif performative == CANCEL_PERFORMATIVE:
-                    if self.agent.transport_assigned == str(transport_id):
+                    if self.agent.get_taxi_transport_id() == str(transport_id):
                         logger.warning(
                             "Customer {} received a CANCEL from Transport {}.".format(self.agent.name, transport_id))
                         self.agent.status = CUSTOMER_WAITING
