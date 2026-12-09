@@ -21,7 +21,7 @@ new Vue({
         return {
             zoom: 14,
             center: [39.47, -0.37],
-            url: 'https://cartodb-basemaps-{s}.global.ssl.fastly.net/light_all/{z}/{x}/{y}.png',
+           url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
             transportIcon: L.icon({iconUrl: 'assets/img/transport.png', iconSize: [38, 55]}),
             customerIcon: L.icon({iconUrl: 'assets/img/customer.png', iconSize: [38, 40]}),
             stationIcon: L.icon({iconUrl: 'assets/img/station.png', iconSize: [38, 40]}),

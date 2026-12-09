@@ -86,7 +86,10 @@
 
 
             <v-map :zoom="zoom" :center="center" ref="map">
-                <v-tilelayer :url="url"></v-tilelayer>
+                <v-tilelayer
+                    :url="url"
+                    attribution="&copy; <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors">
+                </v-tilelayer>
                 <span v-for="transport in transports">
                     <v-marker :lat-lng="transport.latlng" :icon="transport.icon" @l-move="set_speed($event, transport)">
                         <v-popup :content="transport.popup"></v-popup>
