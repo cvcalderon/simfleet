@@ -12,7 +12,7 @@ from simfleet.communications.protocol import (
     INFORM_PERFORMATIVE,
 )
 from simfleet.common.agents.customer import CustomerAgent
-from simfleet.common.mixins.taxi import TaxiMixin
+from simfleet.common.mixins.customer.taxi import TaxiMixin
 from simfleet.utils.abstractstrategies import StrategyBehaviour
 from simfleet.utils.helpers import new_random_position
 

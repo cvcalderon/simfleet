@@ -1,3 +1,4 @@
+from loguru import logger
 from spade.template import Template
 
 from simfleet.communications.protocol import (
@@ -7,6 +8,7 @@ from simfleet.communications.protocol import (
 
 from simfleet.common.agents.customer import CustomerAgent
 from simfleet.common.mixins.movable import MovableMixin
+from simfleet.utils.helpers import distance_in_meters
 
 class PedestrianAgent(MovableMixin, CustomerAgent):
     """
@@ -79,3 +81,36 @@ class PedestrianAgent(MovableMixin, CustomerAgent):
                 pedestrian constraint is not configured.
         """
         self.max_walking_dist = distance
+
+    def can_walk(self, coords):
+        """
+        Return whether the customer may walk to the supplied coordinates.
+
+        When no maximum walking distance is configured, every destination is
+        considered walkable. Otherwise, the geographic distance from the current
+        customer position is compared with ``max_walking_dist``.
+
+        Args:
+            coords: Candidate destination coordinates.
+
+        Returns:
+            bool: True when the destination satisfies the walking constraint.
+        """
+        if self.max_walking_dist is None:
+            return True
+
+        distance = distance_in_meters(
+            self.get_position(),
+            coords
+        )
+
+        logger.debug(
+            "Agent[{}]: Maximum walking distance is {}. "
+            "Distance to transport is {}.".format(
+                self.name,
+                self.max_walking_dist,
+                distance
+            )
+        )
+
+        return distance <= self.max_walking_dist

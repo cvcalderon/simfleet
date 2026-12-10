@@ -107,7 +107,7 @@ CUSTOMER_STRATEGY_PROFILES = (
             REQUEST_PROTOCOL,
             QUERY_PROTOCOL,
         ),
-        reset_method="reset_station_sharing_context",
+        reset_method="reset_sharing_context",
     ),
 
     StrategyProfile(

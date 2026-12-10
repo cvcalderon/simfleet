@@ -15,14 +15,8 @@ if TYPE_CHECKING:
 from simfleet.common.lib.customers.models.pedestrian import (
     PedestrianAgent,
 )
-from simfleet.common.mixins.taxi import TaxiMixin
-
-from simfleet.common.lib.customers.models.sharingcustomer import (
-    SharingCustomerAgent,
-)
-from simfleet.common.lib.customers.models.stationsharingcustomer import (
-    StationSharingCustomerAgent,
-)
+from simfleet.common.mixins.customer.taxi import TaxiMixin
+from simfleet.common.mixins.customer.sharing import SharingMixin
 from simfleet.common.lib.customers.models.publictransportcustomer import (
     PublicTransportCustomerAgent,
 )
@@ -60,8 +54,7 @@ class DestinationStep:
 
 class MultiModalCustomerAgent(
     TaxiMixin,
-    SharingCustomerAgent,
-    StationSharingCustomerAgent,
+    SharingMixin,
     PublicTransportCustomerAgent,
 ):
     """
@@ -108,7 +101,6 @@ class MultiModalCustomerAgent(
 
         self._init_taxi_state()
         self._init_sharing_state()
-        self._init_station_sharing_state()
         self._init_public_transport_state(
             **kwargs
         )
@@ -257,7 +249,7 @@ class MultiModalCustomerAgent(
         """
         Signal explicit completion of the active modal strategy.
 
-        Legacy CustomerAgent implementations treat this hook as a no-op.
+        Monomodal CustomerAgent implementations treat this hook as a no-op.
         MultiModalCustomerAgent converts it into an asyncio.Event notification
         consumed by the orchestration FSM.
         """
@@ -283,7 +275,7 @@ class MultiModalCustomerAgent(
         """
         Return True so a completed modal behaviour terminates after signalling.
 
-        Legacy customers return False from the base implementation because their
+        Monomodal customers return False from the base implementation because their
         strategy may remain cyclic. Multimodal execution requires the completed
         modal behaviour to stop before the itinerary can advance.
         """

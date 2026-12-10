@@ -1,10 +1,9 @@
-import math
-from uuid import uuid4
 import json
 
 from loguru import logger
 from spade.message import Message
-from spade.behaviour import State
+
+from simfleet.common.lib.customers.models.sharingcustomer import SharingCustomerStrategyBehaviour
 
 from simfleet.utils.abstractstrategies import FSMSimfleetBehaviour
 
@@ -31,756 +30,341 @@ from simfleet.utils.helpers import (
 
 
 # ==================================================================
-# ---------------------- Strategy Behaviour ------------------------
+# -------------------- Operational helpers -------------------------
 # ==================================================================
 
-class SharingCustomerStrategyBehaviour(State):
+async def _cancel_transport_booking(
+    behaviour,
+    transport_id
+):
     """
-    Base SPADE State shared by the free-floating Sharing customer FSM.
+    Cancel the current Sharing booking attempt.
 
-    The customer owns the public lifecycle of a Sharing mobility request:
+    REQUEST_PROTOCOL / CANCEL_PERFORMATIVE propagates the same service
+    identifiers and any recorded failure reason to the selected vehicle.
 
-    - creation of the logical ``service_id`` and ``service_requested``;
-    - validation of the selected vehicle and ``service_assigned``;
-    - walking approach movement toward the reserved vehicle;
-    - terminal ``service_completed`` or ``service_failed``.
+    Args:
+        behaviour: Concrete sharing state performing this operation.
+        transport_id: Sharing transport JID.
 
-    The Sharing transport owns the public ``service_started`` milestone and
-    vehicle-service movement. The customer mirrors that start locally when it
-    receives the corresponding transport status.
+    """
+    if transport_id is None:
+        return
 
-    Candidate discovery is performed through Sharing FleetManagers. A customer
-    may receive several vehicle candidates, filter them by walking
-    reachability, select the nearest remaining candidate, and retry another
-    candidate after a booking refusal without creating a second service ID.
+    msg = Message()
 
-    This class provides service-correlation, movement-metric, candidate
-    booking, and transport-messaging helpers. It is an FSM State helper; the
-    complete customer FSM is defined by FSMSharingCustomerStrategyBehaviour.
+    msg.to = str(transport_id)
+
+    msg.set_metadata(
+        "protocol",
+        REQUEST_PROTOCOL
+    )
+
+    msg.set_metadata(
+        "performative",
+        CANCEL_PERFORMATIVE
+    )
+
+    content = behaviour._service_message_content(
+        {
+            "customer_id": str(behaviour.agent.jid),
+            "terminal_status": "failed",
+        },
+        transport_id=transport_id,
+    )
+    context = behaviour.get_service_context()
+    if context is not None and context.get("failure_reason") is not None:
+        content["failure_reason"] = context.get("failure_reason")
+    msg.body = json.dumps(content)
+
+    logger.info(
+        "Customer [{}]: Cancelling booking "
+        "with sharing transport [{}].".format(
+            behaviour.agent.name,
+            transport_id
+        )
+    )
+
+    await behaviour.send(msg)
+
+
+async def _inform_transport_arrival(behaviour):
+    """
+    Inform the reserved Sharing vehicle that the customer reached it.
+
+    The message uses REQUEST_PROTOCOL / INFORM_PERFORMATIVE and carries
+    ``status=CUSTOMER_IN_TRANSPORT``.
+
+    This notification ends the pedestrian approach from the customer's
+    perspective and allows the Sharing transport to emit the public
+    ``service_started`` milestone.
+
+    The method itself does not emit ``service_started``.
+
+    Args:
+        behaviour: Concrete sharing state performing this operation.
+    """
+    transport_id = (
+        behaviour.agent.get_sharing_transport_id()
+    )
+
+    if transport_id is None:
+        logger.warning(
+            "Customer [{}]: Cannot inform arrival "
+            "without a current transport.".format(
+                behaviour.agent.name
+            )
+        )
+        return
+
+    msg = Message()
+
+    msg.to = str(transport_id)
+
+    msg.set_metadata(
+        "protocol",
+        REQUEST_PROTOCOL
+    )
+
+    msg.set_metadata(
+        "performative",
+        INFORM_PERFORMATIVE
+    )
+
+    msg.body = json.dumps(
+        behaviour._service_message_content(
+            {
+                "customer_id": str(behaviour.agent.jid),
+                "status": CUSTOMER_IN_TRANSPORT,
+            },
+            transport_id=transport_id,
+        )
+    )
+
+    logger.info(
+        "Customer [{}]: Arrived at sharing transport [{}].".format(
+            behaviour.agent.name,
+            transport_id
+        )
+    )
+
+    await behaviour.send(msg)
+
+
+async def _fail_and_stop(behaviour, failure_reason):
+    """
+    Emit the terminal Sharing failure, clear transient customer state, and
+    stop the customer agent.
+
+    Any pending movement is discarded before ``service_failed`` is emitted.
+    The service context, pending booking, selected Sharing vehicle, and
+    candidate cache are then cleared.
+
+    Args:
+        behaviour: Concrete sharing state performing this operation.
+        failure_reason (str): Canonical failure reason.
+
+    """
+    behaviour.discard_pending_movement()
+    behaviour.fail_service(failure_reason)
+    behaviour.clear_service_context()
+    behaviour.agent.clear_sharing_pending_transport()
+    behaviour.agent.clear_sharing_transport()
+    behaviour.agent.clear_sharing_transport_candidates()
+    await behaviour.agent.stop()
+
+
+class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
+    """
+    Discover and select a usable free-floating Sharing transport.
+
+    FleetManager discovery is treated as operational bootstrap. No canonical
+    user service is created while no Sharing FleetManager is available.
+
+    Once at least one FleetManager can receive a candidate query, the customer
+    creates or reuses its canonical service context and emits
+    ``service_requested`` exactly once.
+
+    Candidate responses from multiple FleetManagers are correlated through the
+    same ``service_id`` and merged by transport JID. Candidates are then
+    filtered by pedestrian reachability and the nearest remaining vehicle is
+    selected for booking.
+
+    Candidate exhaustion after the service has started is terminal and emits
+    ``service_failed`` through the common failure path.
+
+    A selected vehicle is stored as the pending transport and execution
+    advances to ``CUSTOMER_WAITING_FOR_APPROVAL``.
     """
 
     METRICS_MODALITY = "sharing"
-    _METRICS_SERVICE_CONTEXT_ATTR = "_metrics_service_context"
-    _METRICS_PENDING_MOVEMENT_ATTR = "_metrics_pending_movement"
-    _METRICS_MOVEMENT_PHASES = {"approach", "service", "auxiliary"}
 
-    def _metrics_modality(self):
-        """
-        Return the canonical free-floating Sharing modality.
-
-        Returns:
-            str: ``"sharing"``.
-
-        Raises:
-            ValueError: If a concrete strategy does not define
-                ``METRICS_MODALITY``.
-        """
-        modality = self.METRICS_MODALITY
-        if modality is None:
-            raise ValueError(
-                "A concrete metrics strategy must declare METRICS_MODALITY."
-            )
-        return modality
-
-    def get_service_context(self):
-        """
-        Return the active canonical Sharing service context.
-
-        Returns:
-            dict | None: Current schema-1.0 service context.
-        """
-        return getattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-
-    def create_service_context(
-        self,
-        service_id=None,
-        user_id=None,
-        transport_id=None,
-        origin=None,
-        destination=None,
-        emit_requested=False,
-    ):
-        """
-        Create and store one canonical Sharing service context.
-
-        The Sharing customer normally creates the ``service_id`` when candidate
-        discovery begins and emits ``service_requested`` at that point.
-
-        The same context survives candidate refusals so retries do not create
-        additional logical services.
-
-        Args:
-            service_id: Optional existing logical service identifier.
-            user_id: Sharing customer JID.
-            transport_id: Optional selected Sharing transport JID.
-            origin: Customer trip origin.
-            destination: Final customer destination.
-            emit_requested (bool): Whether to emit ``service_requested``.
-
-        Returns:
-            dict | None: Created or reusable service context.
-        """
-        current = self.get_service_context()
-        if current is not None:
-            requested_id = str(service_id) if service_id is not None else None
-            if (
-                current.get("terminal_status") is None
-                and (
-                    requested_id is None
-                    or current.get("service_id") == requested_id
-                )
-            ):
-                return current
-            logger.warning(
-                "Agent[{}]: Refusing to replace metrics service context [{}] "
-                "with [{}] before it is cleared.".format(
-                    self.agent.name,
-                    current.get("service_id"),
-                    requested_id,
-                )
-            )
-            return None
-
-        if service_id is None:
-            if not emit_requested:
-                logger.warning(
-                    "Agent[{}]: A transport-side metrics context requires "
-                    "the customer-created service_id.".format(self.agent.name)
-                )
-                return None
-            service_id = str(uuid4())
-        else:
-            service_id = str(service_id)
-
-        if not emit_requested and user_id is None:
-            logger.warning(
-                "Agent[{}]: A transport-side metrics context requires user_id.".format(
-                    self.agent.name
-                )
-            )
-            return None
-
-        context = {
-            "service_id": service_id,
-            "modality": self._metrics_modality(),
-            "user_id": self.agent.bare_jid(
-                user_id if user_id is not None else self.agent.jid
-            ),
-            "transport_id": self.agent.bare_jid(transport_id),
-            "origin": origin,
-            "destination": destination,
-            "requested": True,
-            "request_emitted": False,
-            "assigned": False,
-            "started": False,
-            "terminal_status": None,
-            "pending_movement": None,
-        }
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            context,
-        )
-
-        if emit_requested:
-            details = self._service_event_details(context)
-            details["origin"] = origin
-            details["destination"] = destination
-            self.agent.events_store.emit(
-                event_type="service_requested",
-                details=details,
-            )
-            context["request_emitted"] = True
-
-        return context
-
-    def get_or_create_service_context(self, **kwargs):
-        """
-        Return the matching active Sharing service context or create one.
-
-        Candidate retries reuse the existing context and therefore preserve the
-        original ``service_id``.
-
-        Args:
-            **kwargs: Arguments forwarded to ``create_service_context()``.
-
-        Returns:
-            dict | None: Matching or newly created service context.
-        """
-        context = self.get_service_context()
-        service_id = kwargs.get("service_id")
-        if context is not None:
-            if (
-                service_id is None
-                or context.get("service_id") == str(service_id)
-            ):
-                return context
-            logger.warning(
-                "Agent[{}]: Message/service context mismatch: [{}] != [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                    service_id,
-                )
-            )
-            return None
-        return self.create_service_context(**kwargs)
-
-    def clear_service_context(self):
-        """
-        Clear a terminal Sharing service context when no movement remains.
-
-        Unfinished services and contexts still owning pending movement are
-        deliberately retained.
-
-        Returns:
-            bool: True when no service context remains.
-        """
-        context = self.get_service_context()
-        if context is None:
-            return True
-        if context.get("terminal_status") is None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear unfinished metrics service [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        if context.get("pending_movement") is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear metrics service [{}] with a "
-                "pending movement.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-        return True
-
-    def _service_event_details(self, context=None):
-        """
-        Build canonical identifiers shared by Sharing service events.
-
-        Returns:
-            dict | None: Modality, service, user, and transport identifiers.
-        """
-        context = context or self.get_service_context()
-        if context is None:
-            return None
-        return {
-            "modality": context["modality"],
-            "service_id": context["service_id"],
-            "user_id": context.get("user_id"),
-            "transport_id": context.get("transport_id"),
-        }
-
-    def add_service_identifiers(
-        self,
-        content=None,
-        context=None,
-        transport_id=None,
-    ):
-        """
-        Add canonical Sharing service identifiers to a copied payload.
-
-        Args:
-            content (dict | None): Existing payload.
-            context (dict | None): Service context.
-            transport_id: Optional Sharing transport identifier.
-
-        Returns:
-            dict: Payload extended with canonical identifiers.
-
-        Raises:
-            ValueError: If no service context is available.
-        """
-        context = context or self.get_service_context()
-        if context is None:
-            raise ValueError("Cannot propagate identifiers without a service context.")
-        result = dict(content or {})
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        result.update(self._service_event_details(context))
-        return result
-
-    def message_matches_service(self, content, context=None):
-        """
-        Validate that a message belongs to the expected Sharing service.
-
-        Service ID, modality, user identifier, and any already assigned transport
-        identifier must match the local context.
-
-        Returns:
-            bool: True when the message belongs to the active service.
-        """
-        context = context or self.get_service_context()
-        if context is None or not isinstance(content, dict):
-            return False
-
-        for key in ("service_id", "modality", "user_id"):
-            if content.get(key) is None:
-                return False
-
-        if str(content["service_id"]) != context["service_id"]:
-            return False
-        if content["modality"] != context["modality"]:
-            return False
-        if self.agent.bare_jid(content["user_id"]) != context.get("user_id"):
-            return False
-
-        expected_transport = context.get("transport_id")
-        received_transport = content.get("transport_id")
-        if expected_transport is not None:
-            if received_transport is None:
-                return False
-            if self.agent.bare_jid(received_transport) != expected_transport:
-                return False
-        return True
-
-    def mark_service_assigned(self, transport_id):
-        """
-        Mirror Sharing assignment state without emitting ``service_assigned``.
-
-        Returns:
-            bool: True when the local assignment is valid.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return context.get("transport_id") == transport_id
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        return True
-
-    def mark_service_started(self, transport_id=None):
-        """
-        Mirror Sharing service start emitted by the reserved transport.
-
-        The customer uses this when receiving transport status indicating that
-        vehicle use has started. No duplicate ``service_started`` event is emitted.
-
-        Returns:
-            bool: True when the local context can be marked started.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if transport_id is not None:
-            transport_id = self.agent.bare_jid(transport_id)
-            if (
-                context.get("transport_id") is not None
-                and context.get("transport_id") != transport_id
-            ):
-                return False
-            context["transport_id"] = transport_id
-        if context.get("transport_id") is None:
-            return False
-        context["assigned"] = True
-        context["started"] = True
-        return True
-
-    def assign_service(self, transport_id, extra_details=None):
-        """
-        Bind the accepted Sharing vehicle and emit ``service_assigned`` once.
-
-        The customer owns this public assignment milestone because it is emitted
-        only after validating the selected vehicle's ACCEPT response.
-
-        Returns:
-            bool: True when assignment was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return False
-
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_assigned",
-            details=details,
-        )
-        return True
-
-    def start_service(self, transport_id=None, extra_details=None):
-        """
-        Mark Sharing service use as started and emit ``service_started``.
-
-        The helper remains part of the generic metrics contract, although the
-        current Sharing customer FSM does not normally own this public milestone;
-        the Sharing transport emits it and the customer mirrors it through
-        ``mark_service_started()``.
-
-        Returns:
-            bool: True when the start event was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if context.get("started"):
-            return False
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        if context.get("transport_id") is None:
-            return False
-
-        context["started"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_started",
-            details=details,
-        )
-        return True
-
-    def complete_service(self, extra_details=None):
-        """
-        Mark the Sharing service completed and emit ``service_completed``.
-
-        Completion requires the local context to have been marked started.
-
-        In the current Sharing lifecycle, the customer owns this terminal public
-        event after receiving ``CUSTOMER_IN_DEST`` from the reserved transport.
-
-        Returns:
-            bool: True when completion was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if not context.get("started"):
-            logger.warning(
-                "Agent[{}]: Refusing to complete service [{}] before it starts.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-
-        context["terminal_status"] = "completed"
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_completed",
-            details=details,
-        )
-        return True
-
-    def fail_service(self, failure_reason=None, extra_details=None):
-        """
-        Mark the Sharing service failed and emit ``service_failed``.
-
-        Candidate exhaustion, walking-route failure, transport cancellation, and
-        other terminal customer-side errors use this public failure contract.
-
-        Returns:
-            bool: True when failure was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-
-        context["terminal_status"] = "failed"
-        if failure_reason is not None:
-            context["failure_reason"] = failure_reason
-        details = self._service_event_details(context)
-        if failure_reason is not None:
-            details["failure_reason"] = failure_reason
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_failed",
-            details=details,
-        )
-        return True
-
-    def set_pending_movement(
-        self,
-        phase,
-        distance_m,
-        extra_details=None,
-        require_service=True,
-    ):
-        """
-        Register one planned Sharing-customer movement for deferred emission.
-
-        The current customer FSM uses this principally for the walking approach
-        from the customer's position to the reserved free-floating vehicle.
-
-        That movement is recorded as ``phase="approach"`` with
-        ``movement_mode="walking"``.
-
-        ``movement_completed`` is emitted only after physical arrival is
-        confirmed.
-
-        Returns:
-            bool: True when the movement was registered.
-
-        Raises:
-            ValueError: If phase or distance violates the canonical movement
-                contract.
-        """
-        if phase not in self._METRICS_MOVEMENT_PHASES:
-            raise ValueError("Invalid metrics movement phase: {}".format(phase))
-        if (
-            isinstance(distance_m, bool)
-            or not isinstance(distance_m, (int, float))
-            or not math.isfinite(distance_m)
-            or distance_m < 0
-        ):
-            raise ValueError("distance_m must be a finite non-negative number.")
-
-        context = self.get_service_context()
-        if require_service and context is None:
-            return False
-        if getattr(self.agent, self._METRICS_PENDING_MOVEMENT_ATTR, None) is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to overwrite a pending metrics movement.".format(
-                    self.agent.name
-                )
-            )
-            return False
-
-        details = {
-            "modality": self._metrics_modality(),
-            "transport_id": None,
-            "user_id": None,
-            "service_id": None,
-            "phase": phase,
-            "distance_m": float(distance_m),
-        }
-        if context is not None:
-            details.update(self._service_event_details(context))
-        else:
-            details["transport_id"] = self.agent.bare_jid(self.agent.jid)
-        details.update(extra_details or {})
-
-        pending = {"details": details}
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            pending,
-        )
-        if context is not None:
-            context["pending_movement"] = pending
-        return True
-
-    def complete_pending_movement(self):
-        """
-        Emit the pending Sharing-customer movement as ``movement_completed``.
-
-        Returns:
-            bool: True when one pending movement existed and was emitted.
-        """
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-
-        self.agent.events_store.emit(
-            event_type="movement_completed",
-            details=dict(pending["details"]),
-        )
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-    def discard_pending_movement(self):
-        """
-        Discard an incomplete Sharing-customer movement without emitting a metric.
-
-        Returns:
-            bool: True when one pending movement existed.
-        """
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-    def reset_service_assignment(self):
-        """
-        Remove a refused pre-start Sharing transport from the service context.
-
-        The logical service itself remains open so another candidate may be tried
-        with the same ``service_id``.
-
-        The reset is allowed only before service start and before any terminal
-        state.
-
-        Returns:
-            bool: True when assignment state was reset.
-        """
-        context = self.get_service_context()
-        if (
-            context is None
-            or context.get("terminal_status") is not None
-            or context.get("started")
-        ):
-            return False
-        context["transport_id"] = None
-        context["assigned"] = False
-        return True
-
-    def _request_identity_matches(self, content):
-        """
-        Validate a booking response against the open Sharing request.
-
-        Service ID, modality, user ID, and transport ID must be present. Service,
-        modality, and user identity must match the current customer context.
-
-        Returns:
-            bool: True when the response is compatible with the open request.
-        """
-        context = self.get_service_context()
-        if context is None or not isinstance(content, dict):
-            return False
-        for key in ("service_id", "modality", "user_id", "transport_id"):
-            if content.get(key) is None:
-                return False
-        return (
-            str(content["service_id"]) == context.get("service_id")
-            and content["modality"] == context.get("modality")
-            and self.agent.bare_jid(content["user_id"]) == context.get("user_id")
-        )
-
-    def _message_sender_matches_transport(self, content, sender):
-        """
-        Verify that the payload transport identifier matches the XMPP sender.
-
-        Returns:
-            bool: True when both identify the same bare JID.
-        """
-        if not isinstance(content, dict) or content.get("transport_id") is None:
-            return False
-        return self.agent.bare_jid(content.get("transport_id")) == self.agent.bare_jid(sender)
-
-    def _service_message_content(self, content=None, transport_id=None):
-        """
-        Build a Sharing message payload carrying canonical service identifiers.
-
-        An explicit transport identifier may be inserted for candidate-specific
-        booking messages without changing the logical service identifier.
-
-        Returns:
-            dict: Payload extended with service correlation fields.
-
-        Raises:
-            ValueError: If no open service context exists.
-        """
-        context = self.get_service_context()
-        if context is None:
-            raise ValueError("Cannot build a sharing service message without an open context.")
-        result = dict(content or {})
-        details = self._service_event_details(context)
-        if transport_id is not None:
-            details["transport_id"] = self.agent.bare_jid(transport_id)
-        result.update(details)
-        return result
-
-    async def _fail_and_stop(self, failure_reason):
-        """
-        Emit the terminal Sharing failure, clear transient customer state, and
-        stop the customer agent.
-
-        Any pending movement is discarded before ``service_failed`` is emitted.
-        The service context, pending booking, selected Sharing vehicle, and
-        candidate cache are then cleared.
-
-        Args:
-            failure_reason (str): Canonical failure reason.
-        """
-        self.discard_pending_movement()
-        self.fail_service(failure_reason)
-        self.clear_service_context()
-        self.agent.clear_pending_transport()
-        self.agent.clear_sharing_transport()
-        self.agent.clear_transport_candidates()
-        await self.agent.stop()
 
     async def on_start(self):
-        """
-        Initializes the logger and timers. Call to parent method if overloaded.
-        """
-        logger.debug("Strategy {} started in customer {}".format(type(self).__name__, self.agent.name))
-
-    async def go_to_transport(self):
-        """
-        Start pedestrian movement toward the currently reserved Sharing vehicle.
-
-        The target vehicle and its last known position come from the customer's
-        active Sharing transport context.
-
-        Returns:
-            tuple: Result returned by the customer's ``move_to()`` operation.
-
-        Raises:
-            RuntimeError: If no current Sharing transport or position is known.
-        """
-        transport_id = (
-            self.agent.get_sharing_transport_id()
-        )
-
-        transport_position = (
-            self.agent.get_sharing_transport_position()
-        )
-
-        if (
-            transport_id is None
-            or transport_position is None
-        ):
-            raise RuntimeError(
-                "No current sharing transport is available to walk to."
+        """Set the customer status before candidate discovery."""
+        await super().on_start()
+        self.agent.status = CUSTOMER_WAITING
+        logger.debug(
+            "Agent[{}]: The sharing customer is waiting.".format(
+                self.agent.name
             )
+        )
+
+    async def run(self):
+        """
+        Discover FleetManagers, gather Sharing candidates, and select one vehicle.
+
+        Absence of FleetManagers does not create a canonical service. The customer
+        retries discovery after an operational delay.
+
+        Once candidate querying can begin, ``service_requested`` is emitted through
+        the persistent service context. Responses are accepted only when their
+        protocol, performative, request type, and service identifiers match the
+        open Sharing request.
+
+        Candidate vehicles are deduplicated by JID, filtered by
+        ``can_walk()``, and the nearest remaining candidate is selected.
+
+        When no usable candidate remains, the service fails terminally and the
+        customer agent stops.
+
+        A selected candidate receives the booking request and the FSM advances to
+        ``CUSTOMER_WAITING_FOR_APPROVAL``.
+        """
+        # Fleet discovery is operational.  Do not create a user service until
+        # there is a FleetManager to which a candidate request can be sent.
+        if not self.agent.get_fleetmanagers():
+            logger.info(
+                "Agent[{}]: Looking for sharing fleet managers.".format(
+                    self.agent.name
+                )
+            )
+            fleetmanagers = await self.agent.get_list_agent_position(
+                self.agent.fleet_type,
+                self.agent.get_fleetmanagers(),
+            )
+            self.agent.set_fleetmanagers(fleetmanagers)
+            if not fleetmanagers:
+                await self.agent.sleep(5)
+            self.set_next_state(CUSTOMER_WAITING)
+            return
+
+        # Request candidates only when the local retry set is empty.  The
+        # service context survives refusals, so a retry never creates a second
+        # service_id.
+        if not self.agent.get_sharing_transport_candidates():
+            context = self.get_or_create_service_context(
+                user_id=self.agent.jid,
+                origin=self.agent.get_position(),
+                destination=self.agent.customer_dest,
+                emit_requested=True,
+            )
+            if context is None:
+                await _fail_and_stop(self, "service_context_error")
+                return
+
+            fleetmanagers = self.agent.get_fleetmanagers() or {}
+            for fleetmanager_id in fleetmanagers.keys():
+                await self.request_transport_candidates(fleetmanager_id)
+
+            candidates = {}
+            responses = 0
+
+            while responses < len(fleetmanagers):
+                msg = await self.receive(timeout=5)
+                if not msg:
+                    break
+
+                protocol = msg.get_metadata("protocol")
+                performative = msg.get_metadata("performative")
+                if (
+                    protocol != REQUEST_PROTOCOL
+                    or performative != INFORM_PERFORMATIVE
+                ):
+                    continue
+                try:
+                    content = json.loads(msg.body)
+                except (json.JSONDecodeError, TypeError):
+                    logger.warning(
+                        "Agent[{}]: Invalid sharing candidates response.".format(
+                            self.agent.name
+                        )
+                    )
+                    continue
+                if content.get("request_type") != "sharing_candidates":
+                    continue
+                if not self.message_matches_service(content):
+                    logger.warning(
+                        "Agent[{}]: Ignoring stale sharing candidate response from [{}].".format(
+                            self.agent.name,
+                            msg.sender,
+                        )
+                    )
+                    continue
+
+                responses += 1
+                vehicles = content.get("vehicles", [])
+                if not isinstance(vehicles, list):
+                    continue
+                for vehicle in vehicles:
+                    if not isinstance(vehicle, dict):
+                        continue
+                    vehicle_id = vehicle.get("jid")
+                    position = vehicle.get("position")
+                    if vehicle_id is None or position is None:
+                        continue
+                    candidates[str(vehicle_id)] = vehicle
+
+            self.agent.set_sharing_transport_candidates(list(candidates.values()))
+            if not self.agent.get_sharing_transport_candidates():
+                logger.info(
+                    "Agent[{}]: No sharing transports are available for the request.".format(
+                        self.agent.name
+                    )
+                )
+                await _fail_and_stop(self, "no_usable_candidate")
+                return
+
+        valid_candidates = []
+        for candidate in self.agent.get_sharing_transport_candidates():
+            position = candidate.get("position")
+            if position is None:
+                continue
+            if self.agent.can_walk(position):
+                valid_candidates.append(candidate)
+
+        self.agent.set_sharing_transport_candidates(valid_candidates)
+        if not valid_candidates:
+            logger.info(
+                "Agent[{}]: No sharing transport is reachable on foot.".format(
+                    self.agent.name
+                )
+            )
+            await _fail_and_stop(self, "no_usable_candidate")
+            return
+
+        selected_transport = self.select_transport()
+        if selected_transport is None:
+            await _fail_and_stop(self, "no_usable_candidate")
+            return
+
+        transport_id = selected_transport.get("jid")
+        if transport_id is None:
+            self.agent.remove_sharing_transport_candidate(transport_id)
+            await _fail_and_stop(self, "no_usable_candidate")
+            return
 
         logger.info(
-            "Customer [{}]: Walking to sharing transport [{}].".format(
+            "Agent[{}]: Selected sharing transport [{}].".format(
                 self.agent.name,
-                transport_id
+                transport_id,
             )
         )
-
-        return await self.agent.move_to(
-            transport_position
-        )
+        self.agent.set_sharing_pending_transport(selected_transport)
+        await self.request_transport_booking(selected_transport)
+        self.agent.status = CUSTOMER_WAITING_FOR_APPROVAL
+        self.set_next_state(CUSTOMER_WAITING_FOR_APPROVAL)
+        return
 
     async def request_transport_candidates(
         self,
@@ -851,7 +435,7 @@ class SharingCustomerStrategyBehaviour(State):
             dict | None: Selected Sharing transport candidate.
         """
         candidates = (
-            self.agent.get_transport_candidates()
+            self.agent.get_sharing_transport_candidates()
         )
 
         if not candidates:
@@ -934,327 +518,6 @@ class SharingCustomerStrategyBehaviour(State):
         await self.send(msg)
 
 
-    async def cancel_transport_booking(
-        self,
-        transport_id
-    ):
-        """
-        Cancel the current Sharing booking attempt.
-
-        REQUEST_PROTOCOL / CANCEL_PERFORMATIVE propagates the same service
-        identifiers and any recorded failure reason to the selected vehicle.
-
-        Args:
-            transport_id: Sharing transport JID.
-        """
-        if transport_id is None:
-            return
-
-        msg = Message()
-
-        msg.to = str(transport_id)
-
-        msg.set_metadata(
-            "protocol",
-            REQUEST_PROTOCOL
-        )
-
-        msg.set_metadata(
-            "performative",
-            CANCEL_PERFORMATIVE
-        )
-
-        content = self._service_message_content(
-            {
-                "customer_id": str(self.agent.jid),
-                "terminal_status": "failed",
-            },
-            transport_id=transport_id,
-        )
-        context = self.get_service_context()
-        if context is not None and context.get("failure_reason") is not None:
-            content["failure_reason"] = context.get("failure_reason")
-        msg.body = json.dumps(content)
-
-        logger.info(
-            "Customer [{}]: Cancelling booking "
-            "with sharing transport [{}].".format(
-                self.agent.name,
-                transport_id
-            )
-        )
-
-        await self.send(msg)
-
-    async def inform_transport_arrival(self):
-        """
-        Inform the reserved Sharing vehicle that the customer reached it.
-
-        The message uses REQUEST_PROTOCOL / INFORM_PERFORMATIVE and carries
-        ``status=CUSTOMER_IN_TRANSPORT``.
-
-        This notification ends the pedestrian approach from the customer's
-        perspective and allows the Sharing transport to emit the public
-        ``service_started`` milestone.
-
-        The method itself does not emit ``service_started``.
-        """
-        transport_id = (
-            self.agent.get_sharing_transport_id()
-        )
-
-        if transport_id is None:
-            logger.warning(
-                "Customer [{}]: Cannot inform arrival "
-                "without a current transport.".format(
-                    self.agent.name
-                )
-            )
-            return
-
-        msg = Message()
-
-        msg.to = str(transport_id)
-
-        msg.set_metadata(
-            "protocol",
-            REQUEST_PROTOCOL
-        )
-
-        msg.set_metadata(
-            "performative",
-            INFORM_PERFORMATIVE
-        )
-
-        msg.body = json.dumps(
-            self._service_message_content(
-                {
-                    "customer_id": str(self.agent.jid),
-                    "status": CUSTOMER_IN_TRANSPORT,
-                },
-                transport_id=transport_id,
-            )
-        )
-
-        logger.info(
-            "Customer [{}]: Arrived at sharing transport [{}].".format(
-                self.agent.name,
-                transport_id
-            )
-        )
-
-        await self.send(msg)
-
-    async def run(self):
-        """
-        Execute the concrete Sharing customer FSM state.
-
-        Raises:
-            NotImplementedError: When a concrete state does not implement
-                execution.
-        """
-        raise NotImplementedError
-
-# ==================================================================
-# -------------------------End Behaviour----------------------------
-# ==================================================================
-
-
-
-################################################################
-#                                                              #
-#                       Customer Strategy                      #
-#                                                              #
-################################################################
-class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
-    """
-    Discover and select a usable free-floating Sharing transport.
-
-    FleetManager discovery is treated as operational bootstrap. No canonical
-    user service is created while no Sharing FleetManager is available.
-
-    Once at least one FleetManager can receive a candidate query, the customer
-    creates or reuses its canonical service context and emits
-    ``service_requested`` exactly once.
-
-    Candidate responses from multiple FleetManagers are correlated through the
-    same ``service_id`` and merged by transport JID. Candidates are then
-    filtered by pedestrian reachability and the nearest remaining vehicle is
-    selected for booking.
-
-    Candidate exhaustion after the service has started is terminal and emits
-    ``service_failed`` through the common failure path.
-
-    A selected vehicle is stored as the pending transport and execution
-    advances to ``CUSTOMER_WAITING_FOR_APPROVAL``.
-    """
-
-    async def on_start(self):
-        await super().on_start()
-        self.agent.status = CUSTOMER_WAITING
-        logger.debug(
-            "Agent[{}]: The sharing customer is waiting.".format(
-                self.agent.name
-            )
-        )
-
-    async def run(self):
-        """
-        Discover FleetManagers, gather Sharing candidates, and select one vehicle.
-
-        Absence of FleetManagers does not create a canonical service. The customer
-        retries discovery after an operational delay.
-
-        Once candidate querying can begin, ``service_requested`` is emitted through
-        the persistent service context. Responses are accepted only when their
-        protocol, performative, request type, and service identifiers match the
-        open Sharing request.
-
-        Candidate vehicles are deduplicated by JID, filtered by
-        ``can_walk()``, and the nearest remaining candidate is selected.
-
-        When no usable candidate remains, the service fails terminally and the
-        customer agent stops.
-
-        A selected candidate receives the booking request and the FSM advances to
-        ``CUSTOMER_WAITING_FOR_APPROVAL``.
-        """
-        # Fleet discovery is operational.  Do not create a user service until
-        # there is a FleetManager to which a candidate request can be sent.
-        if not self.agent.get_fleetmanagers():
-            logger.info(
-                "Agent[{}]: Looking for sharing fleet managers.".format(
-                    self.agent.name
-                )
-            )
-            fleetmanagers = await self.agent.get_list_agent_position(
-                self.agent.fleet_type,
-                self.agent.get_fleetmanagers(),
-            )
-            self.agent.set_fleetmanagers(fleetmanagers)
-            if not fleetmanagers:
-                await self.agent.sleep(5)
-            self.set_next_state(CUSTOMER_WAITING)
-            return
-
-        # Request candidates only when the local retry set is empty.  The
-        # service context survives refusals, so a retry never creates a second
-        # service_id.
-        if not self.agent.get_transport_candidates():
-            context = self.get_or_create_service_context(
-                user_id=self.agent.jid,
-                origin=self.agent.get_position(),
-                destination=self.agent.customer_dest,
-                emit_requested=True,
-            )
-            if context is None:
-                await self._fail_and_stop("service_context_error")
-                return
-
-            fleetmanagers = self.agent.get_fleetmanagers() or {}
-            for fleetmanager_id in fleetmanagers.keys():
-                await self.request_transport_candidates(fleetmanager_id)
-
-            candidates = {}
-            responses = 0
-
-            while responses < len(fleetmanagers):
-                msg = await self.receive(timeout=5)
-                if not msg:
-                    break
-
-                protocol = msg.get_metadata("protocol")
-                performative = msg.get_metadata("performative")
-                if (
-                    protocol != REQUEST_PROTOCOL
-                    or performative != INFORM_PERFORMATIVE
-                ):
-                    continue
-                try:
-                    content = json.loads(msg.body)
-                except (json.JSONDecodeError, TypeError):
-                    logger.warning(
-                        "Agent[{}]: Invalid sharing candidates response.".format(
-                            self.agent.name
-                        )
-                    )
-                    continue
-                if content.get("request_type") != "sharing_candidates":
-                    continue
-                if not self.message_matches_service(content):
-                    logger.warning(
-                        "Agent[{}]: Ignoring stale sharing candidate response from [{}].".format(
-                            self.agent.name,
-                            msg.sender,
-                        )
-                    )
-                    continue
-
-                responses += 1
-                vehicles = content.get("vehicles", [])
-                if not isinstance(vehicles, list):
-                    continue
-                for vehicle in vehicles:
-                    if not isinstance(vehicle, dict):
-                        continue
-                    vehicle_id = vehicle.get("jid")
-                    position = vehicle.get("position")
-                    if vehicle_id is None or position is None:
-                        continue
-                    candidates[str(vehicle_id)] = vehicle
-
-            self.agent.set_transport_candidates(list(candidates.values()))
-            if not self.agent.get_transport_candidates():
-                logger.info(
-                    "Agent[{}]: No sharing transports are available for the request.".format(
-                        self.agent.name
-                    )
-                )
-                await self._fail_and_stop("no_usable_candidate")
-                return
-
-        valid_candidates = []
-        for candidate in self.agent.get_transport_candidates():
-            position = candidate.get("position")
-            if position is None:
-                continue
-            if self.agent.can_walk(position):
-                valid_candidates.append(candidate)
-
-        self.agent.set_transport_candidates(valid_candidates)
-        if not valid_candidates:
-            logger.info(
-                "Agent[{}]: No sharing transport is reachable on foot.".format(
-                    self.agent.name
-                )
-            )
-            await self._fail_and_stop("no_usable_candidate")
-            return
-
-        selected_transport = self.select_transport()
-        if selected_transport is None:
-            await self._fail_and_stop("no_usable_candidate")
-            return
-
-        transport_id = selected_transport.get("jid")
-        if transport_id is None:
-            self.agent.remove_transport_candidate(transport_id)
-            await self._fail_and_stop("no_usable_candidate")
-            return
-
-        logger.info(
-            "Agent[{}]: Selected sharing transport [{}].".format(
-                self.agent.name,
-                transport_id,
-            )
-        )
-        self.agent.set_pending_transport(selected_transport)
-        await self.request_transport_booking(selected_transport)
-        self.agent.status = CUSTOMER_WAITING_FOR_APPROVAL
-        self.set_next_state(CUSTOMER_WAITING_FOR_APPROVAL)
-        return
-
-
 class SharingCustomerWaitingForApprovalState(
     SharingCustomerStrategyBehaviour
 ):
@@ -1284,7 +547,11 @@ class SharingCustomerWaitingForApprovalState(
     Walking-route and unexpected setup failures terminate the Sharing service.
     """
 
+    METRICS_MODALITY = "sharing"
+
+
     async def on_start(self):
+        """Set the status while awaiting the selected vehicle booking response."""
         await super().on_start()
         self.agent.status = CUSTOMER_WAITING_FOR_APPROVAL
         logger.debug(
@@ -1316,17 +583,17 @@ class SharingCustomerWaitingForApprovalState(
         Route or unexpected approach errors emit ``service_failed``, cancel the
         accepted booking, clear transient Sharing state, and stop the customer.
         """
-        pending_transport = self.agent.get_pending_transport()
+        pending_transport = self.agent.get_sharing_pending_transport()
         if pending_transport is None:
             logger.warning(
                 "Agent[{}]: Waiting for approval without a pending transport.".format(
                     self.agent.name
                 )
             )
-            await self._fail_and_stop("missing_pending_candidate")
+            await _fail_and_stop(self, "missing_pending_candidate")
             return
 
-        pending_transport_id = self.agent.get_pending_transport_id()
+        pending_transport_id = self.agent.get_sharing_pending_transport_id()
         msg = await self.receive(timeout=60)
         if not msg:
             self.set_next_state(CUSTOMER_WAITING_FOR_APPROVAL)
@@ -1384,10 +651,10 @@ class SharingCustomerWaitingForApprovalState(
                     pending_transport_id,
                 )
             )
-            self.agent.remove_transport_candidate(pending_transport_id)
-            self.agent.clear_pending_transport()
-            if not self.agent.get_transport_candidates():
-                await self._fail_and_stop("no_usable_candidate")
+            self.agent.remove_sharing_transport_candidate(pending_transport_id)
+            self.agent.clear_sharing_pending_transport()
+            if not self.agent.get_sharing_transport_candidates():
+                await _fail_and_stop(self, "no_usable_candidate")
                 return
             self.agent.status = CUSTOMER_WAITING
             self.set_next_state(CUSTOMER_WAITING)
@@ -1396,7 +663,7 @@ class SharingCustomerWaitingForApprovalState(
         # ACCEPT: the validated booking is the unique assignment milestone for
         # this free-floating service.
         if not self.assign_service(pending_transport_id):
-            await self._fail_and_stop("assignment_state_error")
+            await _fail_and_stop(self, "assignment_state_error")
             return
 
         logger.info(
@@ -1410,7 +677,7 @@ class SharingCustomerWaitingForApprovalState(
         if position is not None:
             transport["position"] = position
         self.agent.set_sharing_transport(transport)
-        self.agent.clear_pending_transport()
+        self.agent.clear_sharing_pending_transport()
 
         try:
             distance, _, _ = await self.go_to_transport()
@@ -1428,8 +695,8 @@ class SharingCustomerWaitingForApprovalState(
                 extra_details={"movement_mode": "walking"},
             )
             self.complete_pending_movement()
-            self.agent.clear_transport_candidates()
-            await self.inform_transport_arrival()
+            self.agent.clear_sharing_transport_candidates()
+            await _inform_transport_arrival(self)
             self.agent.status = CUSTOMER_IN_TRANSPORT
             self.set_next_state(CUSTOMER_IN_TRANSPORT)
             return
@@ -1437,11 +704,11 @@ class SharingCustomerWaitingForApprovalState(
         except PathRequestException:
             reason = "approach_route_failed"
             self.fail_service(reason)
-            await self.cancel_transport_booking(pending_transport_id)
+            await _cancel_transport_booking(self, pending_transport_id)
             self.discard_pending_movement()
             self.clear_service_context()
             self.agent.clear_sharing_transport()
-            self.agent.clear_transport_candidates()
+            self.agent.clear_sharing_transport_candidates()
             await self.agent.stop()
             return
 
@@ -1454,18 +721,80 @@ class SharingCustomerWaitingForApprovalState(
             )
             reason = "approach_unexpected_error"
             self.fail_service(reason)
-            await self.cancel_transport_booking(pending_transport_id)
+            await _cancel_transport_booking(self, pending_transport_id)
             self.discard_pending_movement()
             self.clear_service_context()
             self.agent.clear_sharing_transport()
-            self.agent.clear_transport_candidates()
+            self.agent.clear_sharing_transport_candidates()
             await self.agent.stop()
             return
 
-        self.agent.clear_transport_candidates()
+        self.agent.clear_sharing_transport_candidates()
         self.agent.status = CUSTOMER_MOVING_TO_TRANSPORT
         self.set_next_state(CUSTOMER_MOVING_TO_TRANSPORT)
         return
+
+    async def go_to_transport(self):
+        """
+        Start pedestrian movement toward the currently reserved Sharing vehicle.
+
+        The target vehicle and its last known position come from the customer's
+        active Sharing transport context.
+
+        Returns:
+            tuple: Result returned by the customer's ``move_to()`` operation.
+
+        Raises:
+            RuntimeError: If no current Sharing transport or position is known.
+        """
+        transport_id = (
+            self.agent.get_sharing_transport_id()
+        )
+
+        transport_position = (
+            self.agent.get_sharing_transport_position()
+        )
+
+        if (
+            transport_id is None
+            or transport_position is None
+        ):
+            raise RuntimeError(
+                "No current sharing transport is available to walk to."
+            )
+
+        logger.info(
+            "Customer [{}]: Walking to sharing transport [{}].".format(
+                self.agent.name,
+                transport_id
+            )
+        )
+
+        return await self.agent.move_to(
+            transport_position
+        )
+
+    def _request_identity_matches(self, content):
+        """
+        Validate a booking response against the open Sharing request.
+
+        Service ID, modality, user ID, and transport ID must be present. Service,
+        modality, and user identity must match the current customer context.
+
+        Returns:
+            bool: True when the response is compatible with the open request.
+        """
+        context = self.get_service_context()
+        if context is None or not isinstance(content, dict):
+            return False
+        for key in ("service_id", "modality", "user_id", "transport_id"):
+            if content.get(key) is None:
+                return False
+        return (
+            str(content["service_id"]) == context.get("service_id")
+            and content["modality"] == context.get("modality")
+            and self.agent.bare_jid(content["user_id"]) == context.get("user_id")
+        )
 
 
 class SharingCustomerMovingToTransportState(
@@ -1488,7 +817,11 @@ class SharingCustomerMovingToTransportState(
     treated as terminal service failure.
     """
 
+    METRICS_MODALITY = "sharing"
+
+
     async def on_start(self):
+        """Set the status for the walking approach to the booked vehicle."""
         await super().on_start()
         self.agent.status = CUSTOMER_MOVING_TO_TRANSPORT
         logger.debug(
@@ -1516,7 +849,7 @@ class SharingCustomerMovingToTransportState(
         """
         transport_id = self.agent.get_sharing_transport_id()
         if transport_id is None:
-            await self._fail_and_stop("missing_assigned_transport")
+            await _fail_and_stop(self, "missing_assigned_transport")
             return
 
         if not self.agent.is_in_destination():
@@ -1531,7 +864,7 @@ class SharingCustomerMovingToTransportState(
                 )
             )
             self.fail_service("approach_movement_missing")
-            await self.cancel_transport_booking(transport_id)
+            await _cancel_transport_booking(self, transport_id)
             self.clear_service_context()
             self.agent.clear_sharing_transport()
             await self.agent.stop()
@@ -1543,7 +876,7 @@ class SharingCustomerMovingToTransportState(
                 transport_id,
             )
         )
-        await self.inform_transport_arrival()
+        await _inform_transport_arrival(self)
         self.agent.status = CUSTOMER_IN_TRANSPORT
         self.set_next_state(CUSTOMER_IN_TRANSPORT)
         return
@@ -1573,7 +906,11 @@ class SharingCustomerInTransportState(
     stops the customer.
     """
 
+    METRICS_MODALITY = "sharing"
+
+
     async def on_start(self):
+        """Set the status for the active shared-vehicle trip."""
         await super().on_start()
         self.agent.status = CUSTOMER_IN_TRANSPORT
         logger.debug(
@@ -1605,7 +942,7 @@ class SharingCustomerInTransportState(
         """
         transport_id = self.agent.get_sharing_transport_id()
         if transport_id is None:
-            await self._fail_and_stop("missing_assigned_transport")
+            await _fail_and_stop(self, "missing_assigned_transport")
             return
 
         msg = await self.receive(timeout=60)
@@ -1651,7 +988,7 @@ class SharingCustomerInTransportState(
             self.fail_service(reason)
             self.clear_service_context()
             self.agent.clear_sharing_transport()
-            self.agent.clear_transport_candidates()
+            self.agent.clear_sharing_transport_candidates()
             await self.agent.stop()
             return
 
@@ -1670,7 +1007,7 @@ class SharingCustomerInTransportState(
             # so mirror the transport's start before closing the user service.
             self.mark_service_started(transport_id)
             if not self.complete_service():
-                await self._fail_and_stop("terminal_state_error")
+                await _fail_and_stop(self, "terminal_state_error")
                 return
             logger.info(
                 "Agent[{}]: Customer reached the destination using sharing transport [{}].".format(
@@ -1704,12 +1041,16 @@ class SharingCustomerInDestState(
     the complete Sharing strategy to terminate normally.
     """
 
+    METRICS_MODALITY = "sharing"
+
+
     async def on_start(self):
+        """Set terminal status and clear the vehicle selection context."""
         await super().on_start()
         self.agent.status = CUSTOMER_IN_DEST
-        self.agent.clear_pending_transport()
+        self.agent.clear_sharing_pending_transport()
         self.agent.clear_sharing_transport()
-        self.agent.clear_transport_candidates()
+        self.agent.clear_sharing_transport_candidates()
         logger.debug(
             "Agent[{}]: The sharing customer is at the destination.".format(
                 self.agent.name
@@ -1761,7 +1102,7 @@ class FSMSharingCustomerStrategyBehaviour(
 
     Normal FSM termination invokes ``notify_modal_completion()`` so a
     MultiModalCustomerAgent may continue to its next itinerary leg. For
-    ordinary legacy customers that hook remains a no-op.
+    ordinary monomodal customers that hook remains a no-op.
 
     Generic FSM lifecycle instrumentation is inherited from
     FSMSimfleetBehaviour.
@@ -1775,7 +1116,7 @@ class FSMSharingCustomerStrategyBehaviour(
         event. The customer hook is then invoked so multimodal orchestration may
         observe successful modal completion.
 
-        Legacy non-multimodal customers retain the default no-op hook.
+        Monomodal customers retain the default no-op hook.
         """
         await super().on_end()
         self.agent.notify_modal_completion()
