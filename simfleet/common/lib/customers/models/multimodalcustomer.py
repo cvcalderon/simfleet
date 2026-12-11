@@ -17,9 +17,7 @@ from simfleet.common.lib.customers.models.pedestrian import (
 )
 from simfleet.common.mixins.customer.taxi import TaxiMixin
 from simfleet.common.mixins.customer.sharing import SharingMixin
-from simfleet.common.lib.customers.models.publictransportcustomer import (
-    PublicTransportCustomerAgent,
-)
+from simfleet.common.mixins.customer.publictransport import PublicTransportMixin
 
 @dataclass(frozen=True)
 class DestinationStep:
@@ -55,7 +53,8 @@ class DestinationStep:
 class MultiModalCustomerAgent(
     TaxiMixin,
     SharingMixin,
-    PublicTransportCustomerAgent,
+    PublicTransportMixin,
+    PedestrianAgent,
 ):
     """
     Customer that executes heterogeneous mobility services sequentially.
@@ -352,3 +351,4 @@ class MultiModalCustomerAgent(
             int: Current destination-plan index.
         """
         return self.current_destination_index
+

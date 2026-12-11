@@ -771,45 +771,7 @@ class PublicTransportCustomerStrategyBehaviour(
             )
         )
 
-    def get_stop_id(
-        self,
-        stop
-    ):
-        """
-        Return the logical PublicTransport stop identifier from a stop descriptor.
 
-        Args:
-            stop (dict | None): Journey stop descriptor.
-
-        Returns:
-            object | None: Stop identifier.
-        """
-        if stop is None:
-            return None
-
-        return stop.get(
-            "id"
-        )
-
-    def get_stop_jid(
-        self,
-        stop
-    ):
-        """
-        Return the XMPP JID of a PublicTransport stop descriptor.
-
-        Args:
-            stop (dict | None): Journey stop descriptor.
-
-        Returns:
-            object | None: Stop JID.
-        """
-        if stop is None:
-            return None
-
-        return stop.get(
-            "jid"
-        )
 
     def select_journey(
         self,
@@ -839,7 +801,7 @@ class PublicTransportCustomerStrategyBehaviour(
         if journeys is None:
 
             journeys = (
-                self.agent.get_journey_candidates()
+                self.agent.get_public_transport_journey_candidates()
             )
 
         if not journeys:
@@ -1004,13 +966,13 @@ class PublicTransportCustomerStrategyBehaviour(
             bool: True when the queue request was sent.
         """
         stop_jid = (
-            self.get_stop_jid(
+            self.agent.get_stop_jid(
                 stop
             )
         )
 
         stop_id = (
-            self.get_stop_id(
+            self.agent.get_stop_id(
                 stop
             )
         )
@@ -1100,7 +1062,7 @@ class PublicTransportCustomerStrategyBehaviour(
             bool: True when the cancellation request was sent.
         """
         stop_jid = (
-            self.get_stop_jid(
+            self.agent.get_stop_jid(
                 stop
             )
         )
@@ -1180,7 +1142,7 @@ class PublicTransportCustomerStrategyBehaviour(
         )
 
         origin_stop = (
-            self.get_stop_id(
+            self.agent.get_stop_id(
                 leg.get(
                     "origin_stop"
                 )
@@ -1188,7 +1150,7 @@ class PublicTransportCustomerStrategyBehaviour(
         )
 
         destination_stop = (
-            self.get_stop_id(
+            self.agent.get_stop_id(
                 leg.get(
                     "destination_stop"
                 )
@@ -1210,11 +1172,8 @@ class PublicTransportCustomerStrategyBehaviour(
 
             return False
 
-        boarding_key = "{}:{}:{}:{}".format(
-            self.agent.current_leg_index,
-            pattern_id,
-            origin_stop,
-            destination_stop,
+        boarding_key = self.agent.get_public_transport_boarding_key(
+            pattern_id, origin_stop, destination_stop
         )
 
         content = self.add_service_identifiers(
@@ -1232,7 +1191,7 @@ class PublicTransportCustomerStrategyBehaviour(
                     destination_stop,
 
                 "leg_index":
-                    self.agent.current_leg_index,
+                    self.agent.get_public_transport_leg_index(),
 
                 "boarding_key":
                     boarding_key,
@@ -1319,7 +1278,7 @@ class PublicTransportCustomerWaitingToMoveState(
     - a finished journey enters terminal ``CUSTOMER_IN_DEST``.
 
     The selected journey remains the runtime source of truth and
-    ``current_leg_index`` determines which leg is dispatched next.
+    ``public_transport_leg_index`` determines which leg is dispatched next.
 
     Unsupported leg types are currently treated as retryable configuration
     errors: the customer remains on the same leg and retries this dispatcher.
@@ -1359,13 +1318,13 @@ class PublicTransportCustomerWaitingToMoveState(
         - a PublicTransport leg enters ``CUSTOMER_IN_STOP``.
 
         Unsupported leg types are logged and retried without advancing
-        ``current_leg_index``.
+        ``public_transport_leg_index``.
         """
         #
         # No journey has been selected yet.
         #
 
-        if self.agent.get_journey() is None:
+        if self.agent.get_public_transport_journey() is None:
 
             fleetmanagers = (
                 self.agent.get_fleetmanagers()
@@ -1475,7 +1434,7 @@ class PublicTransportCustomerWaitingToMoveState(
         # the current leg.
         #
 
-        if self.agent.is_journey_finished():
+        if self.agent.is_public_transport_journey_finished():
 
             self.set_next_state(
                 CUSTOMER_IN_DEST
@@ -1484,7 +1443,7 @@ class PublicTransportCustomerWaitingToMoveState(
             return
 
         leg = (
-            self.agent.get_current_leg()
+            self.agent.get_public_transport_current_leg()
         )
 
         if leg is None:
@@ -1710,7 +1669,7 @@ class PublicTransportCustomerWaitingForJourneyState(
                 journeys
             )
 
-        self.agent.set_journey_candidates(
+        self.agent.set_public_transport_journey_candidates(
             journey_candidates
         )
 
@@ -1729,7 +1688,7 @@ class PublicTransportCustomerWaitingForJourneyState(
                 )
             )
 
-            self.agent.clear_journey()
+            self.agent.clear_public_transport_journey()
 
             self.set_next_state(
                 CUSTOMER_JOURNEY_FAILED
@@ -1742,7 +1701,7 @@ class PublicTransportCustomerWaitingForJourneyState(
         # Customer's runtime source of truth.
         #
 
-        self.agent.set_journey(
+        self.agent.set_public_transport_journey(
             selected_journey
         )
 
@@ -1797,6 +1756,7 @@ class PublicTransportCustomerJourneyFailedState(
 
     async def on_start(self):
 
+        """Record terminal journey failure and its diagnostic context."""
         await super().on_start()
 
         self.agent.status = (
@@ -1818,7 +1778,7 @@ class PublicTransportCustomerJourneyFailedState(
             "no_feasible_journey",
             extra_details={
                 "position": self.agent.get_position(),
-                "leg_index": self.agent.current_leg_index,
+                "leg_index": self.agent.get_public_transport_leg_index(),
             },
         )
 
@@ -1829,9 +1789,9 @@ class PublicTransportCustomerJourneyFailedState(
 
         No next state is selected.
         """
-        self.agent.clear_current_vehicle()
+        self.agent.clear_public_transport_vehicle()
 
-        self.agent.clear_waiting_pattern_id()
+        self.agent.clear_public_transport_waiting_pattern()
 
         self.agent.pedestrian_dest = None
 
@@ -1881,77 +1841,6 @@ class PublicTransportCustomerMovingToDestState(
             CUSTOMER_MOVING_TO_DEST
         )
 
-    def complete_walking_leg(
-        self,
-        leg
-    ):
-        """
-        Finalize one logical walking leg after physical movement completes.
-
-        When the leg ends at a PublicTransport stop, that stop becomes the
-        customer's current logical stop. This applies to access and transfer
-        walking.
-
-        When no destination-stop descriptor exists, the leg is treated as final
-        walking and the current stop is cleared.
-
-        Temporary ``pedestrian_dest`` state is then cleared and
-        ``current_leg_index`` advances exactly once.
-
-        Args:
-            leg (dict): Completed walking journey leg.
-        """
-
-        destination_stop = (
-            leg.get(
-                "destination_stop"
-            )
-        )
-
-        #
-        # Access or transfer walking:
-        #
-        # the walking leg finishes at a Public
-        # Transport Stop.
-        #
-
-        if destination_stop is not None:
-
-            destination_stop_id = (
-                self.get_stop_id(
-                    destination_stop
-                )
-            )
-
-            if destination_stop_id is not None:
-
-                self.agent.set_current_stop(
-                    destination_stop_id
-                )
-
-        #
-        # Final walking:
-        #
-        # the Customer is no longer located at a
-        # Public Transport Stop.
-        #
-
-        else:
-
-            self.agent.clear_current_stop()
-
-        #
-        # pedestrian_dest is only used while the
-        # physical walking movement is active.
-        #
-
-        self.agent.pedestrian_dest = None
-
-        #
-        # The walking leg has been completed.
-        #
-
-        self.agent.advance_leg()
 
     async def run(
         self
@@ -1983,7 +1872,7 @@ class PublicTransportCustomerMovingToDestState(
         leg is attempted again.
         """
         leg = (
-            self.agent.get_current_leg()
+            self.agent.get_public_transport_current_leg()
         )
 
         if leg is None:
@@ -2051,7 +1940,7 @@ class PublicTransportCustomerMovingToDestState(
 
         movement_details = {
             "transport_id": None,
-            "leg_index": self.agent.current_leg_index,
+            "leg_index": self.agent.get_public_transport_leg_index(),
             "movement_mode": "walking",
         }
 
@@ -2071,7 +1960,7 @@ class PublicTransportCustomerMovingToDestState(
                 )
                 self.complete_pending_movement()
 
-            self.complete_walking_leg(
+            self.agent.complete_public_transport_walking_leg(
                 leg
             )
 
@@ -2095,7 +1984,7 @@ class PublicTransportCustomerMovingToDestState(
                     )
                     self.complete_pending_movement()
 
-                self.complete_walking_leg(
+                self.agent.complete_public_transport_walking_leg(
                     leg
                 )
 
@@ -2141,7 +2030,7 @@ class PublicTransportCustomerMovingToDestState(
                 )
                 self.complete_pending_movement()
 
-            self.complete_walking_leg(
+            self.agent.complete_public_transport_walking_leg(
                 leg
             )
 
@@ -2262,7 +2151,7 @@ class PublicTransportCustomerInStopState(
 
         A REFUSE leaves the journey and service open and retries stop admission.
         """
-        leg = self.agent.get_current_leg()
+        leg = self.agent.get_public_transport_current_leg()
 
         if leg is None:
 
@@ -2296,19 +2185,19 @@ class PublicTransportCustomerInStopState(
         )
 
         origin_stop_id = (
-            self.get_stop_id(
+            self.agent.get_stop_id(
                 origin_stop
             )
         )
 
         origin_stop_jid = (
-            self.get_stop_jid(
+            self.agent.get_stop_jid(
                 origin_stop
             )
         )
 
         destination_stop_id = (
-            self.get_stop_id(
+            self.agent.get_stop_id(
                 destination_stop
             )
         )
@@ -2348,7 +2237,7 @@ class PublicTransportCustomerInStopState(
         #
 
         current_stop = (
-            self.agent.get_current_stop()
+            self.agent.get_public_transport_stop_id()
         )
 
         if (
@@ -2542,15 +2431,9 @@ class PublicTransportCustomerInStopState(
             # logically located at the Stop.
             #
 
-            self.agent.set_current_stop(
-                origin_stop_id
+            self.agent.register_public_transport_queue(
+                origin_stop_id, pattern_id
             )
-
-            self.agent.set_waiting_pattern_id(
-                pattern_id
-            )
-
-            self.agent.clear_current_vehicle()
 
             logger.info(
                 "Public transport customer {} "
@@ -2574,7 +2457,7 @@ class PublicTransportCustomerInStopState(
             == REFUSE_PERFORMATIVE
         ):
 
-            self.agent.clear_waiting_pattern_id()
+            self.agent.clear_public_transport_waiting_pattern()
 
             logger.info(
                 "Public transport customer {} "
@@ -2665,7 +2548,7 @@ class PublicTransportCustomerWaitingState(
         board a later compatible vehicle without creating a new service.
         """
         leg = (
-            self.agent.get_current_leg()
+            self.agent.get_public_transport_current_leg()
         )
 
         #
@@ -2705,19 +2588,19 @@ class PublicTransportCustomerWaitingState(
         )
 
         origin_stop_id = (
-            self.get_stop_id(
+            self.agent.get_stop_id(
                 origin_stop
             )
         )
 
         origin_stop_jid = (
-            self.get_stop_jid(
+            self.agent.get_stop_jid(
                 origin_stop
             )
         )
 
         destination_stop_id = (
-            self.get_stop_id(
+            self.agent.get_stop_id(
                 destination_stop
             )
         )
@@ -2744,7 +2627,7 @@ class PublicTransportCustomerWaitingState(
             return
 
         if (
-            self.agent.get_current_stop()
+            self.agent.get_public_transport_stop_id()
             != origin_stop_id
         ):
 
@@ -2753,7 +2636,7 @@ class PublicTransportCustomerWaitingState(
                 "is waiting at logical stop {}, "
                 "but current leg starts at {}.".format(
                     self.agent.name,
-                    self.agent.get_current_stop(),
+                    self.agent.get_public_transport_stop_id(),
                     origin_stop_id
                 )
             )
@@ -2765,7 +2648,7 @@ class PublicTransportCustomerWaitingState(
             return
 
         if (
-            self.agent.get_waiting_pattern_id()
+            self.agent.get_public_transport_waiting_pattern_id()
             != pattern_id
         ):
 
@@ -2774,7 +2657,7 @@ class PublicTransportCustomerWaitingState(
                 "is waiting for pattern {}, "
                 "but current leg requires {}.".format(
                     self.agent.name,
-                    self.agent.get_waiting_pattern_id(),
+                    self.agent.get_public_transport_waiting_pattern_id(),
                     pattern_id
                 )
             )
@@ -2970,7 +2853,7 @@ class PublicTransportCustomerWaitingState(
 
                 continue
 
-            self.agent.set_current_vehicle(
+            self.agent.set_public_transport_vehicle_id(
                 vehicle_id
             )
 
@@ -3065,11 +2948,11 @@ class PublicTransportCustomerWaitingForApprovalState(
         REFUSE clears only candidate transport state and returns to
         ``CUSTOMER_WAITING`` for another vehicle.
         """
-        leg = self.agent.get_current_leg()
+        leg = self.agent.get_public_transport_current_leg()
 
         if leg is None:
 
-            self.agent.clear_current_vehicle()
+            self.agent.clear_public_transport_vehicle()
 
             self.set_next_state(
                 CUSTOMER_WAITING_TO_MOVE
@@ -3079,7 +2962,7 @@ class PublicTransportCustomerWaitingForApprovalState(
 
         if leg.get("type") != "public_transport":
 
-            self.agent.clear_current_vehicle()
+            self.agent.clear_public_transport_vehicle()
 
             self.set_next_state(
                 CUSTOMER_WAITING_TO_MOVE
@@ -3088,7 +2971,7 @@ class PublicTransportCustomerWaitingForApprovalState(
             return
 
         vehicle_id = (
-            self.agent.get_current_vehicle()
+            self.agent.get_public_transport_vehicle_id()
         )
 
         if vehicle_id is None:
@@ -3103,11 +2986,11 @@ class PublicTransportCustomerWaitingForApprovalState(
             leg.get("pattern_id")
         )
 
-        origin_stop_id = self.get_stop_id(
+        origin_stop_id = self.agent.get_stop_id(
             leg.get("origin_stop")
         )
 
-        destination_stop_id = self.get_stop_id(
+        destination_stop_id = self.agent.get_stop_id(
             leg.get("destination_stop")
         )
 
@@ -3125,7 +3008,7 @@ class PublicTransportCustomerWaitingForApprovalState(
                 )
             )
 
-            self.agent.clear_current_vehicle()
+            self.agent.clear_public_transport_vehicle()
             self.clear_candidate_transport()
 
             self.set_next_state(
@@ -3270,17 +3153,11 @@ class PublicTransportCustomerWaitingForApprovalState(
                         "mode": leg.get("mode"),
                         "origin_stop": origin_stop_id,
                         "destination_stop": destination_stop_id,
-                        "leg_index": self.agent.current_leg_index,
+                        "leg_index": self.agent.get_public_transport_leg_index(),
                     },
                 )
 
-                self.agent.set_current_vehicle(
-                    vehicle_id
-                )
-
-                self.agent.clear_waiting_pattern_id()
-
-                self.agent.clear_current_stop()
+                self.agent.register_public_transport_boarding(vehicle_id)
 
                 self.set_next_state(
                     CUSTOMER_IN_TRANSPORT
@@ -3308,7 +3185,7 @@ class PublicTransportCustomerWaitingForApprovalState(
                     expected_vehicle
                 )
 
-                self.agent.clear_current_vehicle()
+                self.agent.clear_public_transport_vehicle()
 
                 self.set_next_state(
                     CUSTOMER_WAITING
@@ -3383,10 +3260,10 @@ class PublicTransportCustomerInTransportState(
         coordinates when available.
 
         The destination stop is stored as the new logical current stop, vehicle and
-        waiting-Pattern execution state are cleared, ``current_leg_index`` advances
+        waiting-Pattern execution state are cleared, ``public_transport_leg_index`` advances
         once, and execution returns to ``CUSTOMER_WAITING_TO_MOVE``.
         """
-        leg = self.agent.get_current_leg()
+        leg = self.agent.get_public_transport_current_leg()
 
         if leg is None:
 
@@ -3397,7 +3274,7 @@ class PublicTransportCustomerInTransportState(
                 )
             )
 
-            self.agent.clear_current_vehicle()
+            self.agent.clear_public_transport_vehicle()
 
             self.set_next_state(
                 CUSTOMER_WAITING_TO_MOVE
@@ -3416,7 +3293,7 @@ class PublicTransportCustomerInTransportState(
                 )
             )
 
-            self.agent.clear_current_vehicle()
+            self.agent.clear_public_transport_vehicle()
 
             self.set_next_state(
                 CUSTOMER_WAITING_TO_MOVE
@@ -3425,7 +3302,7 @@ class PublicTransportCustomerInTransportState(
             return
 
         vehicle_id = (
-            self.agent.get_current_vehicle()
+            self.agent.get_public_transport_vehicle_id()
         )
 
         if vehicle_id is None:
@@ -3456,11 +3333,11 @@ class PublicTransportCustomerInTransportState(
             leg.get("destination_stop")
         )
 
-        origin_stop_id = self.get_stop_id(
+        origin_stop_id = self.agent.get_stop_id(
             origin_stop
         )
 
-        destination_stop_id = self.get_stop_id(
+        destination_stop_id = self.agent.get_stop_id(
             destination_stop
         )
 
@@ -3595,15 +3472,7 @@ class PublicTransportCustomerInTransportState(
                     destination_position
                 )
 
-            self.agent.set_current_stop(
-                destination_stop_id
-            )
-
-            self.agent.clear_current_vehicle()
-
-            self.agent.clear_waiting_pattern_id()
-
-            self.agent.advance_leg()
+            self.agent.complete_public_transport_vehicle_leg(destination_stop_id)
 
             logger.info(
                 "Public transport customer {} "
@@ -3649,6 +3518,7 @@ class PublicTransportCustomerInDestState(
 
     async def on_start(self):
 
+        """Initialize the operational state and record its entry."""
         await super().on_start()
 
         self.agent.status = (
@@ -3656,7 +3526,7 @@ class PublicTransportCustomerInDestState(
         )
 
         journey = (
-            self.agent.get_journey()
+            self.agent.get_public_transport_journey()
             or {}
         )
 
@@ -3688,9 +3558,9 @@ class PublicTransportCustomerInDestState(
         The canonical service context is cleared only after terminal processing has
         occurred.
         """
-        self.agent.clear_current_vehicle()
+        self.agent.clear_public_transport_vehicle()
 
-        self.agent.clear_waiting_pattern_id()
+        self.agent.clear_public_transport_waiting_pattern()
 
         self.agent.pedestrian_dest = None
 
@@ -3955,3 +3825,4 @@ class FSMPublicTransportCustomerStrategyBehaviour(
             CUSTOMER_JOURNEY_FAILED,
             CUSTOMER_JOURNEY_FAILED
         )
+
