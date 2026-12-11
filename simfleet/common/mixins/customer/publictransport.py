@@ -660,3 +660,34 @@ class PublicTransportMixin:
         self.clear_public_transport_vehicle()
         self.clear_public_transport_waiting_pattern()
         self.advance_public_transport_leg()
+
+    def get_public_transport_leg_details(self, leg, require_stop_jid=False):
+        """Return the operational fields needed for a public transport leg.
+
+        Args:
+            leg (dict): Current public transport leg.
+            require_stop_jid (bool): Require an origin-stop XMPP address for
+                queue interactions. Vehicle-only interactions require logical IDs.
+
+        Returns:
+            dict | None: Extracted descriptors and identifiers, or None when
+                a required identifier is missing.
+        """
+        pattern_id = leg.get("pattern_id")
+        origin_stop = leg.get("origin_stop")
+        destination_stop = leg.get("destination_stop")
+        origin_stop_id = self.get_stop_id(origin_stop)
+        origin_stop_jid = self.get_stop_jid(origin_stop) if require_stop_jid else None
+        destination_stop_id = self.get_stop_id(destination_stop)
+        if (pattern_id is None or origin_stop_id is None
+                or destination_stop_id is None
+                or (require_stop_jid and origin_stop_jid is None)):
+            return None
+        return {
+            "pattern_id": pattern_id,
+            "origin_stop": origin_stop,
+            "destination_stop": destination_stop,
+            "origin_stop_id": origin_stop_id,
+            "origin_stop_jid": origin_stop_jid,
+            "destination_stop_id": destination_stop_id,
+        }
