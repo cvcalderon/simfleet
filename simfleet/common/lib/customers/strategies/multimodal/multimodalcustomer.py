@@ -86,9 +86,7 @@ class PrepareModalityState(MultiModalState):
         # Prepare the completion mechanism before starting the strategy.
         #
 
-        profile.prepare_completion(
-            self.agent
-        )
+        self.agent.prepare_modal_completion()
 
         #
         # Add exactly one modal strategy for this itinerary step.
@@ -131,15 +129,13 @@ class WaitModalityState(MultiModalState):
             )
 
         #
-        # Suspend this FSM until the modal strategy really finishes.
+        # Suspend this FSM until the modal strategy signals completion.
         #
 
-        await profile.wait_for_completion(
-            self.agent,
-        )
+        await self.agent.wait_modal_completion()
 
         #
-        # The modal behaviour is no longer active.
+        # The modal behaviour has reported completion.
         #
         # Keep the profile until WAIT_DESTINATION performs
         # the modality-specific reset.

@@ -8,7 +8,7 @@ from simfleet.communications.protocol import (
 )
 
 if TYPE_CHECKING:
-    from simfleet.common.lib.customers.strategies.multimodal.strategyprofiles import (
+    from simfleet.common.lib.customers.strategyprofiles import (
         StrategyProfile,
     )
 
@@ -35,7 +35,7 @@ class DestinationStep:
         strategy_path (str): Configured import path of the modal strategy.
         strategy_class (type): Already resolved strategy class.
         strategy_profile (StrategyProfile): Runtime contract describing the
-            strategy family, protocols, completion mechanism, and reset
+            strategy family, capabilities, protocols, and reset
             method.
         dwell_time (float): Time to remain at the reached destination before
             advancing to the next step.
@@ -179,6 +179,8 @@ class MultiModalCustomerAgent(
             return
 
         reset_method_name = self.active_strategy_profile.reset_method
+        if reset_method_name is None:
+            return
 
         reset_method = getattr(
             self,

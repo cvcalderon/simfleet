@@ -1,3 +1,5 @@
+from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
+
 import json
 
 from loguru import logger
@@ -81,6 +83,13 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
     hook as a no-op, while MultiModalCustomerAgent converts it into explicit
     modal completion signalling.
     """
+
+    strategy_profile = StrategyProfile(
+        family="taxi",
+        capabilities=(TaxiMixin,),
+        protocols=(REQUEST_PROTOCOL,),
+        reset_method="reset_taxi_context",
+    )
 
     async def on_start(self):
         """

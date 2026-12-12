@@ -1,3 +1,8 @@
+from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
+from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
+from simfleet.common.mixins.customer.publictransport import PublicTransportMixin
+from simfleet.communications.protocol import REQUEST_PROTOCOL
+
 from loguru import logger
 
 from simfleet.communications.protocol import ACCEPT_PERFORMATIVE, REFUSE_PERFORMATIVE
@@ -819,6 +824,13 @@ class FSMPublicTransportCustomerStrategyBehaviour(
     Generic FSM lifecycle instrumentation is inherited from
     FSMSimfleetBehaviour.
     """
+
+    strategy_profile = StrategyProfile(
+        family="public_transport",
+        capabilities=(PublicTransportMixin, PedestrianAgent),
+        protocols=(REQUEST_PROTOCOL,),
+        reset_method="reset_public_transport_context",
+    )
 
     async def on_end(self):
         """

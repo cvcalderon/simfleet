@@ -11,7 +11,7 @@ from simfleet.common.lib.customers.models.multimodalcustomer import (
     MultiModalCustomerAgent,
 )
 
-from simfleet.common.lib.customers.strategies.multimodal.strategyprofiles import (
+from simfleet.common.lib.customers.strategyprofiles import (
     resolve_strategy_profile,
 )
 
@@ -428,8 +428,7 @@ class CustomerFactory(Factory):
 
         1. validates destination, fleet type, and strategy path;
         2. loads the modal strategy class with ``load_class()``;
-        3. resolves exactly one StrategyProfile from the strategy inheritance
-           hierarchy;
+        3. resolves the declared or inherited StrategyProfile;
         4. creates a DestinationStep containing the already resolved runtime
            objects.
 

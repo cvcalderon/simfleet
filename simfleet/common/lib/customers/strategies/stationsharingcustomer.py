@@ -1,3 +1,8 @@
+from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
+from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
+from simfleet.common.mixins.customer.sharing import SharingMixin
+from simfleet.communications.protocol import QUERY_PROTOCOL
+
 import json
 
 from loguru import logger
@@ -1206,6 +1211,13 @@ class FSMStationSharingCustomerStrategyBehaviour(
     Generic FSM lifecycle instrumentation is inherited from
     FSMSimfleetBehaviour.
     """
+
+    strategy_profile = StrategyProfile(
+        family="station_sharing",
+        capabilities=(SharingMixin, PedestrianAgent),
+        protocols=(REQUEST_PROTOCOL, QUERY_PROTOCOL),
+        reset_method="reset_sharing_context",
+    )
     async def on_end(self):
         """
         Finalize the StationSharing customer FSM and notify modal orchestration.
