@@ -1,6 +1,7 @@
 from loguru import logger
 from abc import ABC, abstractmethod
 
+from simfleet.common.agents.customer import CustomerAgent
 from simfleet.common.agents.directory import DirectoryAgent
 from simfleet.common.lib.vehicles.models.vehicle import VehicleAgent
 
@@ -372,23 +373,53 @@ class TransportFactory(Factory):
 
 
 class CustomerFactory(Factory):
-    """
-    Factory for legacy single-modality and multimodal customers.
+    """Configure customer models and their declared strategy requirements."""
 
-    Traditional customers receive one operational strategy and one target
-    destination.
+    @staticmethod
+    def _resolve_strategy(agent_class, strategy_class):
+        """Resolve a strategy profile and check its required capabilities."""
+        profile = resolve_strategy_profile(strategy_class)
+        for capability in profile.capabilities:
+            if not issubclass(agent_class, capability):
+                raise ValueError(
+                    f"{agent_class.__name__} cannot execute "
+                    f"{strategy_class.__name__}: missing capability "
+                    f"{capability.__name__}."
+                )
+        return profile
 
-    MultiModalCustomerAgent requires additional preprocessing. Its itinerary
-    configuration is validated before the agent starts, and every modal
-    strategy path is resolved exactly once into:
+    @classmethod
+    def _resolve_destination_plan(cls, agent_class, destinations):
+        """Resolve ordered itinerary steps, allowing stages without a fleet."""
+        if not destinations:
+            raise ValueError(
+                "MultiModalCustomerAgent requires at least one destination."
+            )
 
-    - a strategy class;
-    - one compatible StrategyProfile;
-    - a DestinationStep stored in the ordered destination plan.
+        plan = []
+        for index, step in enumerate(destinations, start=1):
+            if not isinstance(step, dict):
+                raise ValueError(f"Multimodal destination {index} must be a dictionary.")
 
-    This keeps dynamic class loading and strategy-family resolution outside the
-    runtime multimodal orchestration FSM.
-    """
+            destination = step.get("destination")
+            strategy_path = step.get("strategy")
+            if destination is None:
+                raise ValueError(f"Multimodal destination {index} has no destination.")
+            if not strategy_path:
+                raise ValueError(f"Multimodal destination {index} has no strategy.")
+
+            strategy_class = load_class(strategy_path)
+            profile = cls._resolve_strategy(agent_class, strategy_class)
+            plan.append(DestinationStep(
+                id=step.get("id", f"destination_{index}"),
+                destination=destination,
+                fleet_type=step.get("fleet_type"),
+                strategy_path=strategy_path,
+                strategy_class=strategy_class,
+                strategy_profile=profile,
+                dwell_time=step.get("dwell_time", 0),
+            ))
+        return plan
 
     @classmethod
     def create_agent(
@@ -417,235 +448,63 @@ class CustomerFactory(Factory):
         route_profile=None,
         destinations=None,
     ):
+        """Create a customer after resolving its strategy and itinerary.
+
+        The model, top-level strategy and each modal strategy are resolved
+        before constructing the agent. Required capabilities are checked once
+        against the model class. Constructor options are forwarded unchanged.
+        A fleet is optional; the active strategy owns its operational needs.
+        The concrete multimodal model is still recognized until M05 extracts
+        the common orchestration capability.
         """
-        Create and configure a traditional or multimodal customer.
-
-        The configured customer model is resolved first. When the model derives
-        from MultiModalCustomerAgent, the factory validates the complete
-        destination plan before agent runtime begins.
-
-        For every multimodal destination, the factory:
-
-        1. validates destination, fleet type, and strategy path;
-        2. loads the modal strategy class with ``load_class()``;
-        3. resolves the declared or inherited StrategyProfile;
-        4. creates a DestinationStep containing the already resolved runtime
-           objects.
-
-        The resulting plan is installed in the customer after construction. The
-        first DestinationStep becomes the initial customer target.
-
-        Traditional customers instead receive the configured fleet type and
-        single target directly.
-
-        Args:
-            domain (str): XMPP domain.
-            name (str): Customer identifier.
-            password (str): XMPP authentication password.
-            class_ (str): Fully qualified customer model class path.
-            default_strategy (type): Fallback customer strategy.
-            optional (dict | None): Extra constructor arguments.
-            strategy (str | None): Customer strategy class path. For multimodal
-                customers this is the orchestrator strategy.
-            jid_directory: DirectoryAgent JID.
-            fleet_type (str): Fleet used by a traditional customer.
-            route_host (str): Routing-service base address.
-            position: Initial customer coordinates.
-            target: Destination of a traditional customer.
-            speed: Optional pedestrian movement speed.
-            max_walking_dist: Optional generic walking-distance constraint.
-            route_profile (str | None): Routing profile for pedestrian movement.
-            destinations (list | None): Multimodal itinerary configuration.
-
-        Returns:
-            CustomerAgent: Configured traditional or multimodal customer.
-
-        Raises:
-            ValueError: If multimodal configuration is incomplete or invalid.
-            Exception: If ``class_`` is not supplied as an import path.
-        """
-
         jid = f"{name}@{domain}"
         logger.debug("Creating Customer agent: {}".format(jid))
 
-        if type(class_) is str:
+        if not isinstance(class_, str):
+            raise Exception("The agent needs a class in path format.")
 
-            agent_class = load_class(
-                class_
+        agent_class = load_class(class_)
+        if not isinstance(agent_class, type) or not issubclass(agent_class, CustomerAgent):
+            raise TypeError("Customer model must derive from CustomerAgent.")
+
+        is_multimodal_customer = issubclass(agent_class, MultiModalCustomerAgent)
+        if is_multimodal_customer and not isinstance(strategy, str):
+            raise ValueError(
+                "MultiModalCustomerAgent requires a multimodal orchestrator strategy."
             )
 
-            is_multimodal_customer = issubclass(
-                agent_class,
-                MultiModalCustomerAgent,
-            )
+        strategy_class = load_class(strategy) if isinstance(strategy, str) else default_strategy
+        cls._resolve_strategy(agent_class, strategy_class)
+        destination_plan = (
+            cls._resolve_destination_plan(agent_class, destinations)
+            if is_multimodal_customer else None
+        )
 
-            destination_plan = None
-
-            if is_multimodal_customer:
-
-                if not isinstance(
-                    strategy,
-                    str,
-                ):
-                    raise ValueError(
-                        "MultiModalCustomerAgent requires a multimodal "
-                        "orchestrator strategy."
-                    )
-
-                if not destinations:
-                    raise ValueError(
-                        "MultiModalCustomerAgent requires at least one destination."
-                    )
-
-                destination_plan = []
-
-                for index, step in enumerate(
-                    destinations
-                ):
-                    if not isinstance(
-                        step,
-                        dict,
-                    ):
-                        raise ValueError(
-                            "Multimodal destination {} must be a dictionary.".format(
-                                index + 1
-                            )
-                        )
-
-                    destination = step.get(
-                        "destination"
-                    )
-
-                    step_fleet_type = step.get(
-                        "fleet_type"
-                    )
-
-                    strategy_path = step.get(
-                        "strategy"
-                    )
-
-                    if destination is None:
-                        raise ValueError(
-                            "Multimodal destination {} has no destination.".format(
-                                index + 1
-                            )
-                        )
-
-                    if not step_fleet_type:
-                        raise ValueError(
-                            "Multimodal destination {} has no fleet_type.".format(
-                                index + 1
-                            )
-                        )
-
-                    if not strategy_path:
-                        raise ValueError(
-                            "Multimodal destination {} has no strategy.".format(
-                                index + 1
-                            )
-                        )
-
-                    strategy_class = load_class(
-                        strategy_path
-                    )
-
-                    strategy_profile = resolve_strategy_profile(
-                        strategy_class
-                    )
-
-                    destination_plan.append(
-                        DestinationStep(
-                            id=step.get(
-                                "id",
-                                "destination_{}".format(
-                                    index + 1
-                                ),
-                            ),
-                            destination=destination,
-                            fleet_type=step_fleet_type,
-                            strategy_path=strategy_path,
-                            strategy_class=strategy_class,
-                            strategy_profile=strategy_profile,
-                            dwell_time=step.get(
-                                "dwell_time",
-                                0,
-                            ),
-                        )
-                    )
-
-            if optional:
-
-                agent = agent_class(
-                    jid,
-                    password,
-                    **optional
-                )
-
-            else:
-
-                agent = agent_class(
-                    jid,
-                    password
-                )
-
-        else:
-
-            raise Exception(
-                "The agent needs a class in path format."
-            )
-
+        agent = agent_class(jid, password, **(optional or {}))
         agent.set_id(name)
         agent.set_directory(jid_directory)
+        agent.strategy = strategy_class
 
-        # Load strategy if provided
-        if type(strategy) is str:
-            agent.strategy = load_class(strategy)
-        else:
-            agent.strategy = default_strategy
-
-        # Set fleet type for traditional customers.
-        # MultiModalCustomerAgent activates fleet_type per destination.
+        # Multimodal customers activate a fleet (or None) per destination.
         if not is_multimodal_customer:
-            agent.set_fleet_type(
-                fleet_type
-            )
+            agent.set_fleet_type(fleet_type)
 
         agent.set_route_host(route_host)
         if route_profile is not None:
             agent.set_route_profile(route_profile)
         agent.set_boundingbox(bbox)
-
-        agent.set_initial_position(
-            position
-        )
+        agent.set_initial_position(position)
 
         if is_multimodal_customer:
-
-            agent.set_destination_plan(
-                destination_plan
-            )
-
-            first_step = (
-                agent.get_current_destination_step()
-            )
-
-            agent.set_target_position(
-                first_step.destination
-            )
-
+            agent.set_destination_plan(destination_plan)
+            agent.set_target_position(agent.get_current_destination_step().destination)
         else:
+            agent.set_target_position(target)
 
-            agent.set_target_position(
-                target
-            )
-
-        # NEW set maximum walking distance if defined
         if max_walking_dist:
             agent.set_max_walking_dist(max_walking_dist)
-
         if speed:
             agent.set_speed(speed)
-
         return agent
 
 

@@ -26,7 +26,8 @@ class DestinationStep:
     Attributes:
         id (str): Identifier of the itinerary step.
         destination (list): Destination coordinates for this step.
-        fleet_type (str): Fleet type exposed while the step is active.
+        fleet_type (str | None): Fleet type exposed while the step is active,
+            or None for autonomous mobility.
         strategy_path (str): Configured import path of the modal strategy.
         strategy_class (type): Already resolved strategy class.
         strategy_profile (StrategyProfile): Runtime contract describing the
@@ -38,7 +39,7 @@ class DestinationStep:
 
     id: str
     destination: list
-    fleet_type: str
+    fleet_type: str | None
     strategy_path: str
     strategy_class: type
     strategy_profile: "StrategyProfile"
