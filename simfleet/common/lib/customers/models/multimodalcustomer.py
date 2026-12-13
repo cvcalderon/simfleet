@@ -1,11 +1,6 @@
 import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from spade.template import Template
-
-from simfleet.communications.protocol import (
-    MULTIMODAL_CONTROL_PROTOCOL,
-)
 
 if TYPE_CHECKING:
     from simfleet.common.lib.customers.strategyprofiles import (
@@ -117,38 +112,6 @@ class MultiModalCustomerAgent(
         self.destination_plan = []
         self.current_destination_index = 0
 
-    def run_strategy(self):
-        """
-        Start the multimodal orchestration FSM once.
-
-        The orchestrator receives MULTIMODAL_CONTROL_PROTOCOL messages and is
-        responsible only for sequencing modal strategies, not for implementing
-        modality-specific decisions.
-        """
-
-        if self.running_strategy:
-            return
-
-        if self.strategy is None:
-            raise RuntimeError(
-                "MultiModalCustomerAgent has no multimodal strategy configured."
-            )
-
-        template = Template()
-
-        template.set_metadata(
-            "protocol",
-            MULTIMODAL_CONTROL_PROTOCOL,
-        )
-
-        strategy = self.strategy()
-
-        self.add_behaviour(
-            strategy,
-            template,
-        )
-
-        self.running_strategy = True
 
     def reset_movement_context(self):
         """

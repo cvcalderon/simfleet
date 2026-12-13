@@ -22,15 +22,13 @@ class StrategyProfile:
     reset_method: str | None = None
 
     def build_template(self):
-        """Build a fresh SPADE template for a communicating strategy.
+        """Build a fresh SPADE template for the declared protocols.
 
-        Message-free strategy launch is introduced in M04.2. Until then,
-        reject empty protocols instead of installing a match-all template.
+        Empty protocols mean that the strategy receives no messages. Negating
+        an unconstrained template prevents SPADE's match-all default.
         """
         if not self.protocols:
-            raise RuntimeError(
-                f"Strategy profile '{self.family}' has no protocols configured."
-            )
+            return ~Template()
 
         template = None
         for protocol in self.protocols:

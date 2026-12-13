@@ -6,11 +6,8 @@ from spade.behaviour import CyclicBehaviour
 from spade.template import Template
 
 from simfleet.utils.helpers import new_random_position
-from simfleet.communications.protocol import (
-    REQUEST_PROTOCOL,
-    TRAVEL_PROTOCOL,
-    QUERY_PROTOCOL,
-)
+from simfleet.communications.protocol import TRAVEL_PROTOCOL
+from simfleet.common.lib.customers.strategyprofiles import resolve_strategy_profile
 from simfleet.utils.status import CUSTOMER_LOCATION
 
 from simfleet.common.geolocatedagent import GeoLocatedAgent
@@ -74,16 +71,16 @@ class CustomerAgent(GeoLocatedAgent):
             )
 
     def run_strategy(self):
-        """
-        Runs the strategy for the customer agent by creating behaviours for requesting and querying transports.
-        """
-        if not self.running_strategy:
-            template1 = Template()
-            template1.set_metadata("protocol", REQUEST_PROTOCOL)
-            template2 = Template()
-            template2.set_metadata("protocol", QUERY_PROTOCOL)
-            self.add_behaviour(self.strategy(), template1 | template2)
-            self.running_strategy = True
+        """Start the configured customer strategy once using its declared profile."""
+        if self.running_strategy:
+            return
+
+        if self.strategy is None:
+            raise RuntimeError("Customer has no strategy configured.")
+
+        profile = resolve_strategy_profile(self.strategy)
+        self.add_behaviour(self.strategy(), profile.build_template())
+        self.running_strategy = True
 
     def set_target_position(self, coords=None):
         """

@@ -4,7 +4,6 @@ import json
 
 from loguru import logger
 from spade.message import Message
-from spade.template import Template
 
 from simfleet.communications.protocol import (
     REQUEST_PROTOCOL,
@@ -44,22 +43,6 @@ class TaxiCustomerAgent(TaxiMixin, CustomerAgent):
         """
         CustomerAgent.__init__(self, agentjid, password)
         self._init_taxi_state()
-
-    def run_strategy(self):
-        """
-        Start the configured Taxi customer strategy once.
-
-        Taxi service negotiation uses REQUEST_PROTOCOL. Generic
-        TRAVEL_PROTOCOL position updates remain handled by the inherited
-        TravelBehaviour.
-
-        ``running_strategy`` prevents duplicate strategy instances.
-        """
-        if not self.running_strategy:
-            template1 = Template()
-            template1.set_metadata("protocol", REQUEST_PROTOCOL)
-            self.add_behaviour(self.strategy(), template1)
-            self.running_strategy = True
 
 
 class TaxiCustomerStrategyBehaviour(StrategyBehaviour):

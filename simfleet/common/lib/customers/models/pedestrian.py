@@ -1,10 +1,4 @@
 from loguru import logger
-from spade.template import Template
-
-from simfleet.communications.protocol import (
-    REQUEST_PROTOCOL,
-    QUERY_PROTOCOL,
-)
 
 from simfleet.common.agents.customer import CustomerAgent
 from simfleet.common.mixins.movable import MovableMixin
@@ -22,9 +16,8 @@ class PedestrianAgent(MovableMixin, CustomerAgent):
     - pedestrian movement destination context;
     - an optional maximum walking distance.
 
-    Its operational strategy may use REQUEST_PROTOCOL and QUERY_PROTOCOL,
-    while the inherited TravelBehaviour continues handling TRAVEL_PROTOCOL
-    position updates received from transports.
+    The configured strategy declares its own protocols, while the inherited
+    TravelBehaviour handles TRAVEL_PROTOCOL position updates.
     """
     def __init__(self, agentjid, password):
         """
@@ -43,20 +36,6 @@ class PedestrianAgent(MovableMixin, CustomerAgent):
         self.pedestrian_dest = None
         self.max_walking_dist = None
 
-    def run_strategy(self):
-        """
-        Start the configured pedestrian-capable customer strategy once.
-
-        The strategy receives both REQUEST_PROTOCOL and QUERY_PROTOCOL messages.
-        ``running_strategy`` prevents duplicate strategy instances.
-        """
-        if not self.running_strategy:
-            template1 = Template()
-            template1.set_metadata("protocol", REQUEST_PROTOCOL)
-            template2 = Template()
-            template2.set_metadata("protocol", QUERY_PROTOCOL)
-            self.add_behaviour(self.strategy(), template1 | template2)
-            self.running_strategy = True
 
     async def set_position(self, coords=None):
         """
@@ -114,3 +93,4 @@ class PedestrianAgent(MovableMixin, CustomerAgent):
         )
 
         return distance <= self.max_walking_dist
+

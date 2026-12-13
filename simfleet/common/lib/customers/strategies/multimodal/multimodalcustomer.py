@@ -9,6 +9,10 @@ from simfleet.utils.status import (
 
 import asyncio
 
+from simfleet.communications.protocol import MULTIMODAL_CONTROL_PROTOCOL
+from simfleet.common.lib.customers.models.multimodalcustomer import MultiModalCustomerAgent
+from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
+
 # ==================================================================
 # --------------------- Multimodal states --------------------------
 # ==================================================================
@@ -231,6 +235,12 @@ class FSMMultiModalCustomerStrategyBehaviour(
     The FSM coordinates modal behaviours but does not implement
     modality-specific decisions.
     """
+
+    strategy_profile = StrategyProfile(
+        family="multimodal",
+        capabilities=(MultiModalCustomerAgent,),
+        protocols=(MULTIMODAL_CONTROL_PROTOCOL,),
+    )
 
     def setup(self):
 
