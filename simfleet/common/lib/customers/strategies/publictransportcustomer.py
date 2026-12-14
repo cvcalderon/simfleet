@@ -1,3 +1,4 @@
+from simfleet.common.mixins.customer.multimodal import ModalResult
 from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
 from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
 from simfleet.common.mixins.customer.publictransport import PublicTransportMixin
@@ -228,6 +229,7 @@ class PublicTransportCustomerJourneyFailedState(PublicTransportCustomerStrategyB
         self.agent.clear_public_transport_vehicle()
         self.agent.clear_public_transport_waiting_pattern()
         self.agent.pedestrian_dest = None
+        self.agent.report_modal_result(ModalResult.FAILED)
         return
 
 
@@ -756,7 +758,7 @@ class PublicTransportCustomerInDestState(PublicTransportCustomerStrategyBehaviou
     terminal service context are cleared in ``run()``.
 
     No next state is selected, allowing the PublicTransport FSM to terminate
-    naturally and invoke modal-completion orchestration.
+    naturally with its explicitly reported outcome.
     """
 
     async def on_start(self):
@@ -764,14 +766,18 @@ class PublicTransportCustomerInDestState(PublicTransportCustomerStrategyBehaviou
         await super().on_start()
         self.agent.status = CUSTOMER_IN_DEST
         journey = self.agent.get_public_transport_journey() or {}
-        logger.info(
-            'Public transport customer {} completed its journey at {}.'.format(
-                self.agent.name,
-                self.agent.get_position(),
-            )
-        )
         self.complete_pending_movement()
-        self.complete_service(extra_details={'final_position': self.agent.get_position(), 'transfers': journey.get('transfers', 0), 'walking_distance_m': journey.get('walking_distance', 0), 'public_transport_stops': journey.get('public_transport_stops', 0), 'legs': len(journey.get('legs', []))})
+        completed = self.complete_service(extra_details={'final_position': self.agent.get_position(), 'transfers': journey.get('transfers', 0), 'walking_distance_m': journey.get('walking_distance', 0), 'public_transport_stops': journey.get('public_transport_stops', 0), 'legs': len(journey.get('legs', []))})
+        if completed:
+            logger.info(
+                'Public transport customer {} completed its journey at {}.'.format(
+                    self.agent.name,
+                    self.agent.get_position(),
+                )
+            )
+        self.agent.report_modal_result(
+            ModalResult.SUCCESS if completed else ModalResult.FAILED
+        )
 
     async def run(self):
         """
@@ -814,12 +820,8 @@ class FSMPublicTransportCustomerStrategyBehaviour(
     boarding, and owns the unique ``service_completed`` or ``service_failed``
     terminal for the complete door-to-door Journey.
 
-    Successful and failed terminal states have no active outgoing transition in
-    the current implementation. Normal FSM termination invokes
-    ``notify_modal_completion()`` after generic strategy-end instrumentation.
-
-    MultiModalCustomerAgent uses that notification together with customer
-    status to distinguish successful modal completion from fatal modal failure.
+    Terminal states report an explicit modal outcome. The orchestrator
+    waits for full FSM termination before inspecting that outcome.
 
     Generic FSM lifecycle instrumentation is inherited from
     FSMSimfleetBehaviour.
@@ -832,18 +834,6 @@ class FSMPublicTransportCustomerStrategyBehaviour(
         reset_method="reset_public_transport_context",
     )
 
-    async def on_end(self):
-        """
-        Finalize the PublicTransport customer FSM and notify modal orchestration.
-
-        Generic FSM end instrumentation runs first.
-
-        The modal-completion hook is then triggered so MultiModalCustomerAgent may
-        inspect the terminal customer status and either continue the itinerary
-        after success or stop it after modal failure.
-        """
-        await super().on_end()
-        self.agent.notify_modal_completion()
 
     def setup(
         self

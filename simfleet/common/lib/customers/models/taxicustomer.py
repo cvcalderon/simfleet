@@ -60,11 +60,8 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
     Concrete subclasses implement the proposal-selection and service
     progression policy in ``run()``.
 
-    The behaviour also participates in multimodal orchestration. When the
-    complete Taxi customer strategy terminates, ``on_end()`` invokes the
-    generic customer completion hook. Monomodal TaxiCustomerAgent treats that
-    hook as a no-op, while MultiModalCustomerAgent converts it into explicit
-    modal completion signalling.
+    Concrete modal strategies report their terminal outcome using the SPADE
+    exit code. The base lifecycle hooks only emit events and log execution.
     """
 
     strategy_profile = StrategyProfile(
@@ -89,26 +86,14 @@ class TaxiCustomerStrategyBehaviour(StrategyBehaviour):
         )
 
     async def on_end(self):
-        """
-        Finalize Taxi customer strategy execution.
-
-        The generic StrategyBehaviour end hook emits ``final_event`` first. The
-        Taxi customer completion hook is then invoked so multimodal customers can
-        notify their orchestration FSM that the current modal strategy has ended.
-
-        For monomodal TaxiCustomerAgent instances, the completion hook remains a
-        no-op.
-        """
+        """Emit the generic strategy end event and log Taxi termination."""
         await super().on_end()
-
         logger.debug(
             "Agent[{}]: Strategy {} finished.".format(
                 self.agent.name,
                 type(self).__name__,
             )
         )
-
-        self.agent.notify_modal_completion()
 
     async def send_request(self, content=None):
         """

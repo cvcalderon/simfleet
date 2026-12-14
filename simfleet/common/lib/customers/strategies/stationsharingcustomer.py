@@ -1,3 +1,4 @@
+from simfleet.common.mixins.customer.multimodal import ModalResult
 from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
 from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
 from simfleet.common.mixins.customer.sharing import SharingMixin
@@ -247,7 +248,7 @@ class StationSharingCustomerWaitingState(
                         self.agent.name
                     )
                 )
-                await self.agent.stop()
+                await self.agent.fail_modal_strategy()
                 return
             self.agent.clear_sharing_failure()
 
@@ -1108,6 +1109,7 @@ class StationSharingCustomerInDestState(
         self.agent.clear_sharing_transport()
         self.agent.clear_sharing_station_candidates()
 
+        result = ModalResult.FAILED
         context = self.get_service_context()
         if context is not None:
             self.discard_pending_movement()
@@ -1143,28 +1145,29 @@ class StationSharingCustomerInDestState(
                     )
                 )
             else:
-                if not self.complete_service():
-                    self.fail_service("terminal_state_error")
-                logger.info(
-                    "Agent[{}]: Station-sharing trip completed successfully.".format(
-                        self.agent.name
+                if self.complete_service():
+                    result = ModalResult.SUCCESS
+                    logger.info(
+                        "Agent[{}]: Station-sharing trip completed successfully.".format(
+                            self.agent.name
+                        )
                     )
-                )
+                else:
+                    self.fail_service("terminal_state_error")
 
             self.clear_service_context()
+
+        self.agent.report_modal_result(result)
 
     async def run(self):
         """
         Finish the terminal StationSharing state.
 
-        Failed trips stop the customer agent after the canonical failure was
-        emitted during ``on_start()``.
-
-        Successful trips return normally, allowing the FSM to terminate and its
-        ``on_end()`` hook to notify modal orchestration.
+        Failed monomodal trips stop the customer agent; multimodal failures
+        terminate only the active strategy. Successful trips return normally.
         """
         if self.agent.get_sharing_failure() is not None:
-            await self.agent.stop()
+            await self.agent.fail_modal_strategy()
         return
 
 
@@ -1204,9 +1207,8 @@ class FSMStationSharingCustomerStrategyBehaviour(
     The StationSharing transport owns public ``service_started`` and the
     station-to-station vehicle movement.
 
-    Successful FSM termination invokes ``notify_modal_completion()`` so
-    MultiModalCustomerAgent can advance to its next itinerary leg. Monomodal
-    customers retain the default no-op completion hook.
+    The terminal state reports the actual service outcome, independently
+    of the customer status used for legacy presentation.
 
     Generic FSM lifecycle instrumentation is inherited from
     FSMSimfleetBehaviour.
@@ -1218,16 +1220,6 @@ class FSMStationSharingCustomerStrategyBehaviour(
         protocols=(REQUEST_PROTOCOL, QUERY_PROTOCOL),
         reset_method="reset_sharing_context",
     )
-    async def on_end(self):
-        """
-        Finalize the StationSharing customer FSM and notify modal orchestration.
-
-        Generic FSM end instrumentation executes first. The customer's modal
-        completion hook is then called so a multimodal itinerary may observe
-        termination of this StationSharing leg.
-        """
-        await super().on_end()
-        self.agent.notify_modal_completion()
 
     def setup(self):
         """

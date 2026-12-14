@@ -153,14 +153,12 @@ class CustomerAgent(GeoLocatedAgent):
                 """
         return self.fleetmanagers
 
-    def notify_modal_completion(self):
-        """
-        Notify that the active modal customer strategy has finished.
+    def report_modal_result(self, result):
+        """Ignore modal outcome reports during ordinary monomodal execution."""
 
-        Traditional customers do not require orchestration, so the
-        default implementation intentionally does nothing.
-        """
-        return
+    async def fail_modal_strategy(self):
+        """Preserve the existing agent-stop policy for monomodal failures."""
+        await self.stop()
 
     def should_stop_completed_modal_strategy(self):
         """

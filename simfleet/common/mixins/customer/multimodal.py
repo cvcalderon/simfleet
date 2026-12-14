@@ -1,11 +1,19 @@
 """Sequential itinerary state and operations for composed customer agents."""
 
-import asyncio
+from enum import Enum
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
+
+
+class ModalResult(Enum):
+    """Represent the terminal outcome of a modal strategy."""
+
+    SUCCESS = "success"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 @dataclass(frozen=True)
@@ -47,14 +55,13 @@ class MultiModalMixin:
     Initialize explicitly after the Customer/Pedestrian infrastructure. The
     existing movement reset expects pedestrian and movable state. This mixin
     does not instantiate agents, select concrete modalities or launch strategies.
-    The current Event-based completion contract is retained until M05.2.
+    Modal outcomes use the active SPADE behaviour exit code and join contract.
     """
 
     def _init_multimodal_state(self):
         """Initialize an independent itinerary and modal execution context."""
         self.active_strategy = None
         self.active_strategy_profile = None
-        self._modal_completion_event = None
         self.destination_plan = []
         self.current_destination_index = 0
 
@@ -141,54 +148,39 @@ class MultiModalMixin:
         """
         self.active_strategy = None
 
-    def prepare_modal_completion(self):
-        """
-        Prepare the reusable completion Event for the next modal strategy.
+    def report_modal_result(self, result: ModalResult):
+        """Set the outcome on the active behaviour, for example from an FSM state.
 
-        The Event is created on first use and cleared before subsequent modal
-        executions. It must be prepared before the modal behaviour is started to
-        avoid losing an early completion signal.
+        A killed behaviour may already carry an exception or cancellation.
+        Do not overwrite that outcome. Monomodal execution has no active stage.
         """
-        if self._modal_completion_event is None:
-            self._modal_completion_event = asyncio.Event()
-        else:
-            self._modal_completion_event.clear()
+        strategy = self.active_strategy
+        if strategy is not None and not strategy.is_killed():
+            strategy.exit_code = result
 
-    def notify_modal_completion(self):
+    async def fail_modal_strategy(self):
+        """Terminate a failed stage, or stop the agent outside an itinerary."""
+        strategy = self.active_strategy
+        if strategy is None:
+            await self.stop()
+        elif not strategy.is_killed():
+            strategy.kill(exit_code=ModalResult.FAILED)
+
+    async def wait_modal_completion(self) -> ModalResult:
+        """Wait for full SPADE termination and return an explicit modal outcome.
+
+        Missing results and exception exit codes are failures, never successes.
         """
-        Signal explicit completion of the active modal strategy.
-
-        Monomodal CustomerAgent implementations treat this hook as a no-op.
-        MultiModalMixin converts it into an asyncio.Event notification
-        consumed by the orchestration FSM.
-        """
-        if self._modal_completion_event is not None:
-            self._modal_completion_event.set()
-
-    async def wait_modal_completion(self):
-        """
-        Suspend orchestration until the active modal strategy reports completion.
-
-        Raises:
-            RuntimeError: If completion signalling was not prepared before the
-                modal strategy started.
-        """
-        if self._modal_completion_event is None:
-            raise RuntimeError(
-                "Modal completion signal has not been prepared."
-            )
-
-        await self._modal_completion_event.wait()
+        strategy = self.active_strategy
+        if strategy is None:
+            raise RuntimeError("No active modal strategy.")
+        await strategy.join()
+        result = strategy.exit_code
+        return result if isinstance(result, ModalResult) else ModalResult.FAILED
 
     def should_stop_completed_modal_strategy(self):
-        """
-        Return True so a completed modal behaviour terminates after signalling.
-
-        Monomodal customers return False from the base implementation because their
-        strategy may remain cyclic. Multimodal execution requires the completed
-        modal behaviour to stop before the itinerary can advance.
-        """
-        return True
+        """Return whether the current strategy is executing as a modal stage."""
+        return self.active_strategy is not None
 
     def clear_active_strategy_profile(self):
         """

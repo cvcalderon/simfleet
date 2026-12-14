@@ -1,3 +1,4 @@
+from simfleet.common.mixins.customer.multimodal import ModalResult
 import math
 from uuid import uuid4
 import json
@@ -733,6 +734,8 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
             if status == CUSTOMER_IN_DEST:
                 self.agent.status = CUSTOMER_IN_DEST
                 if not self.complete_service():
+                    if self.agent.should_stop_completed_modal_strategy():
+                        self.kill(exit_code=ModalResult.FAILED)
                     return
                 await self.inform_transport(transport_id, CUSTOMER_IN_DEST)
                 logger.info(
@@ -742,7 +745,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                 )
                 self.clear_service_context()
                 if self.agent.should_stop_completed_modal_strategy():
-                    self.kill()
+                    self.kill(exit_code=ModalResult.SUCCESS)
 
                 return
 

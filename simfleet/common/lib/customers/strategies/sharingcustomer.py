@@ -1,3 +1,4 @@
+from simfleet.common.mixins.customer.multimodal import ModalResult
 from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
 from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
 from simfleet.common.mixins.customer.sharing import SharingMixin
@@ -176,7 +177,7 @@ async def _fail_and_stop(behaviour, failure_reason):
     behaviour.agent.clear_sharing_pending_transport()
     behaviour.agent.clear_sharing_transport()
     behaviour.agent.clear_sharing_transport_candidates()
-    await behaviour.agent.stop()
+    await behaviour.agent.fail_modal_strategy()
 
 
 class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
@@ -714,7 +715,7 @@ class SharingCustomerWaitingForApprovalState(
             self.clear_service_context()
             self.agent.clear_sharing_transport()
             self.agent.clear_sharing_transport_candidates()
-            await self.agent.stop()
+            await self.agent.fail_modal_strategy()
             return
 
         except Exception as e:
@@ -731,7 +732,7 @@ class SharingCustomerWaitingForApprovalState(
             self.clear_service_context()
             self.agent.clear_sharing_transport()
             self.agent.clear_sharing_transport_candidates()
-            await self.agent.stop()
+            await self.agent.fail_modal_strategy()
             return
 
         self.agent.clear_sharing_transport_candidates()
@@ -872,7 +873,7 @@ class SharingCustomerMovingToTransportState(
             await _cancel_transport_booking(self, transport_id)
             self.clear_service_context()
             self.agent.clear_sharing_transport()
-            await self.agent.stop()
+            await self.agent.fail_modal_strategy()
             return
 
         logger.info(
@@ -994,7 +995,7 @@ class SharingCustomerInTransportState(
             self.clear_service_context()
             self.agent.clear_sharing_transport()
             self.agent.clear_sharing_transport_candidates()
-            await self.agent.stop()
+            await self.agent.fail_modal_strategy()
             return
 
         if performative != INFORM_PERFORMATIVE:
@@ -1071,6 +1072,7 @@ class SharingCustomerInDestState(
                 self.agent.name
             )
         )
+        self.agent.report_modal_result(ModalResult.SUCCESS)
         return
 
 
@@ -1105,9 +1107,8 @@ class FSMSharingCustomerStrategyBehaviour(
     The Sharing transport owns public ``service_started`` and vehicle-service
     movement.
 
-    Normal FSM termination invokes ``notify_modal_completion()`` so a
-    MultiModalCustomerAgent may continue to its next itinerary leg. For
-    ordinary monomodal customers that hook remains a no-op.
+    The terminal state reports the modal outcome; the orchestrator waits
+    for the complete FSM to terminate.
 
     Generic FSM lifecycle instrumentation is inherited from
     FSMSimfleetBehaviour.
@@ -1120,18 +1121,6 @@ class FSMSharingCustomerStrategyBehaviour(
         reset_method="reset_sharing_context",
     )
 
-    async def on_end(self):
-        """
-        Finalize the Sharing customer FSM and notify modal orchestration.
-
-        ``FSMSimfleetBehaviour.on_end()`` emits the generic strategy lifecycle end
-        event. The customer hook is then invoked so multimodal orchestration may
-        observe successful modal completion.
-
-        Monomodal customers retain the default no-op hook.
-        """
-        await super().on_end()
-        self.agent.notify_modal_completion()
 
     def setup(self):
         """

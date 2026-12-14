@@ -3,9 +3,7 @@ from spade.behaviour import (
     State,
 )
 
-from simfleet.utils.status import (
-    CUSTOMER_IN_DEST,
-)
+from simfleet.common.mixins.customer.multimodal import ModalResult
 
 import asyncio
 
@@ -86,25 +84,9 @@ class PrepareModalityState(MultiModalState):
             profile.build_template()
         )
 
-        #
-        # Prepare the completion mechanism before starting the strategy.
-        #
-
-        self.agent.prepare_modal_completion()
-
-        #
-        # Add exactly one modal strategy for this itinerary step.
-        #
-
-        self.agent.add_behaviour(
-            strategy,
-            template,
-        )
-
-        self.agent.set_active_strategy(
-            strategy,
-            profile,
-        )
+        # Record the active stage before SPADE schedules its execution.
+        self.agent.set_active_strategy(strategy, profile)
+        self.agent.add_behaviour(strategy, template)
 
         self.set_next_state(
             WAIT_MODALITY
@@ -133,13 +115,13 @@ class WaitModalityState(MultiModalState):
             )
 
         #
-        # Suspend this FSM until the modal strategy signals completion.
+        # Suspend this FSM until the modal strategy has fully terminated.
         #
 
-        await self.agent.wait_modal_completion()
+        result = await self.agent.wait_modal_completion()
 
         #
-        # The modal behaviour has reported completion.
+        # The modal behaviour has completed its SPADE lifecycle.
         #
         # Keep the profile until WAIT_DESTINATION performs
         # the modality-specific reset.
@@ -151,7 +133,7 @@ class WaitModalityState(MultiModalState):
         # A finished behaviour is not necessarily a successful trip.
         #
 
-        if self.agent.status != CUSTOMER_IN_DEST:
+        if result is not ModalResult.SUCCESS:
             await self.agent.stop()
             return
 
