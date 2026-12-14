@@ -8,9 +8,10 @@ from simfleet.common.lib.vehicles.models.vehicle import VehicleAgent
 from simfleet.utils.reflection import load_class
 
 from simfleet.common.lib.customers.models.multimodalcustomer import (
-    DestinationStep,
     MultiModalCustomerAgent,
 )
+
+from simfleet.common.mixins.customer.multimodal import DestinationStep
 
 from simfleet.common.lib.customers.strategyprofiles import (
     resolve_strategy_profile,
@@ -849,3 +850,4 @@ class VehicleFactory(Factory):
             agent.set_speed(speed)
 
         return agent
+
