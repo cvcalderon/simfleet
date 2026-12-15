@@ -132,6 +132,31 @@ class MovableMixin:
         )
 
 
+    async def stop_movement(self):
+        """Stop and join registered route movements before reusing route state.
+
+        Only MovingBehaviour instances are affected. Prevent further route
+        steps before waiting for termination, including behaviours that have
+        already requested termination but have not completed their lifecycle.
+        The physical position, destination and accumulated route metrics are
+        preserved. The caller must not launch another route concurrently.
+        """
+        movements = [
+            behaviour for behaviour in self.behaviours
+            if isinstance(behaviour, MovingBehaviour)
+        ]
+        if not movements:
+            return
+
+        self.set("path", None)
+        self.chunked_path = None
+        for behaviour in movements:
+            if not behaviour.is_killed():
+                behaviour.kill()
+        for behaviour in movements:
+            await behaviour.join()
+
+
     async def request_path(self, origin, destination):
         """
         Request a route from the configured routing service.

@@ -89,18 +89,19 @@ class MultiModalMixin:
         self.add_behaviour(strategy, template)
 
     async def wait_modal_step(self) -> ModalResult:
-        """Await the active stage and release its behaviour, retaining its profile."""
+        """Await the stage and its auxiliary movements, retaining its profile."""
         if self.active_strategy is None or self.active_strategy_profile is None:
             raise RuntimeError("No active modal strategy and profile.")
         result = await self.wait_modal_completion()
+        await self.stop_movement()
         self.clear_active_strategy()
         return result
 
     def cleanup_modal_step(self):
         """Reset a terminated stage without selecting or advancing the itinerary.
 
-        The caller decides when cleanup is safe. This resets the existing
-        context, not auxiliary behaviours or outstanding remote services.
+        The preceding wait_modal_step call joins auxiliary route movements.
+        This resets local context, not outstanding remote services.
         """
         if self.active_strategy is not None or self.active_strategy_profile is None:
             raise RuntimeError("Wait for the active modal step before cleanup.")
