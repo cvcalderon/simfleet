@@ -3,12 +3,11 @@ from spade.behaviour import (
     State,
 )
 
-from simfleet.common.mixins.customer.multimodal import ModalResult
+from simfleet.common.mixins.customer.multimodal import ModalResult, MultiModalMixin
 
 import asyncio
 
 from simfleet.communications.protocol import MULTIMODAL_CONTROL_PROTOCOL
-from simfleet.common.lib.customers.models.multimodalcustomer import MultiModalCustomerAgent
 from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
 
 # ==================================================================
@@ -80,7 +79,7 @@ class FSMMultiModalCustomerStrategyBehaviour(
 ):
     """
     Orchestrates the sequential execution of modal customer
-    strategies for a MultiModalCustomerAgent.
+    strategies for a customer providing MultiModalMixin.
 
     The FSM coordinates modal behaviours but does not implement
     modality-specific decisions.
@@ -88,8 +87,9 @@ class FSMMultiModalCustomerStrategyBehaviour(
 
     strategy_profile = StrategyProfile(
         family="multimodal",
-        capabilities=(MultiModalCustomerAgent,),
+        capabilities=(MultiModalMixin,),
         protocols=(MULTIMODAL_CONTROL_PROTOCOL,),
+        requires_destination_plan=True,
     )
 
     def setup(self):

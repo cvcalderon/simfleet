@@ -13,13 +13,15 @@ class StrategyProfile:
 
     Capabilities are classes supplied by the customer. Protocols describe the
     messages accepted by the strategy. A reset method is optional and applies
-    only to modality-specific transient state.
+    only to modality-specific transient state. An orchestrator that needs a
+    non-empty initial itinerary declares requires_destination_plan=True.
     """
 
     family: str
     capabilities: tuple[type, ...]
     protocols: tuple[str, ...]
     reset_method: str | None = None
+    requires_destination_plan: bool = False
 
     def build_template(self):
         """Build a fresh SPADE template for the declared protocols.

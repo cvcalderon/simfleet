@@ -7,11 +7,7 @@ from simfleet.common.lib.vehicles.models.vehicle import VehicleAgent
 
 from simfleet.utils.reflection import load_class
 
-from simfleet.common.lib.customers.models.multimodalcustomer import (
-    MultiModalCustomerAgent,
-)
-
-from simfleet.common.mixins.customer.multimodal import DestinationStep
+from simfleet.common.mixins.customer.multimodal import DestinationStep, MultiModalMixin
 
 from simfleet.common.lib.customers.strategyprofiles import (
     resolve_strategy_profile,
@@ -379,11 +375,8 @@ class CustomerFactory(Factory):
     @classmethod
     def _resolve_destination_plan(cls, agent_class, destinations):
         """Resolve ordered itinerary steps, allowing stages without a fleet."""
-        if not destinations:
-            raise ValueError(
-                "MultiModalCustomerAgent requires at least one destination."
-            )
-
+        if destinations is None:
+            return []
         plan = []
         for index, step in enumerate(destinations, start=1):
             if not isinstance(step, dict):
@@ -398,6 +391,8 @@ class CustomerFactory(Factory):
 
             strategy_class = load_class(strategy_path)
             profile = resolve_strategy_profile(strategy_class, agent_class)
+            if profile.requires_destination_plan:
+                raise ValueError("An itinerary orchestrator cannot be used as a modal step.")
             plan.append(DestinationStep(
                 id=step.get("id", f"destination_{index}"),
                 destination=destination,
@@ -442,8 +437,8 @@ class CustomerFactory(Factory):
         before constructing the agent. Required capabilities are checked
         against the model class before instantiation. Constructor options are forwarded unchanged.
         A fleet is optional; the active strategy owns its operational needs.
-        The concrete multimodal model is still recognized until M05 extracts
-        the common orchestration capability.
+        Customers providing MultiModalMixin may start without an itinerary.
+        A strategy can explicitly require a non-empty initial itinerary.
         """
         jid = f"{name}@{domain}"
         logger.debug("Creating Customer agent: {}".format(jid))
@@ -455,26 +450,29 @@ class CustomerFactory(Factory):
         if not isinstance(agent_class, type) or not issubclass(agent_class, CustomerAgent):
             raise TypeError("Customer model must derive from CustomerAgent.")
 
-        is_multimodal_customer = issubclass(agent_class, MultiModalCustomerAgent)
-        if is_multimodal_customer and not isinstance(strategy, str):
-            raise ValueError(
-                "MultiModalCustomerAgent requires a multimodal orchestrator strategy."
-            )
-
+        has_multimodal_capability = issubclass(agent_class, MultiModalMixin)
         strategy_class = load_class(strategy) if isinstance(strategy, str) else default_strategy
-        resolve_strategy_profile(strategy_class, agent_class)
+        profile = resolve_strategy_profile(strategy_class, agent_class)
+        if destinations is not None and not isinstance(destinations, list):
+            raise ValueError("Multimodal destinations must be a list.")
+        if (destinations or profile.requires_destination_plan) and not has_multimodal_capability:
+            raise ValueError("An itinerary requires MultiModalMixin.")
         destination_plan = (
             cls._resolve_destination_plan(agent_class, destinations)
-            if is_multimodal_customer else None
+            if has_multimodal_capability else []
         )
+        if profile.requires_destination_plan and not destination_plan:
+            raise ValueError(
+                f"{strategy_class.__name__} requires at least one destination."
+            )
 
         agent = agent_class(jid, password, **(optional or {}))
         agent.set_id(name)
         agent.set_directory(jid_directory)
         agent.strategy = strategy_class
 
-        # Multimodal customers activate a fleet (or None) per destination.
-        if not is_multimodal_customer:
+        # A configured itinerary activates its own fleet per stage.
+        if not destination_plan:
             agent.set_fleet_type(fleet_type)
 
         agent.set_route_host(route_host)
@@ -483,9 +481,13 @@ class CustomerFactory(Factory):
         agent.set_boundingbox(bbox)
         agent.set_initial_position(position)
 
-        if is_multimodal_customer:
+        if has_multimodal_capability:
             agent.set_destination_plan(destination_plan)
-            agent.set_target_position(agent.get_current_destination_step().destination)
+            if destination_plan:
+                agent.set_target_position(destination_plan[0].destination)
+            elif target is not None:
+                agent.set_target_position(target)
+            # Without a target or plan, a dynamic orchestrator may choose one later.
         else:
             agent.set_target_position(target)
 

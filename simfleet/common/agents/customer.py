@@ -123,14 +123,15 @@ class CustomerAgent(GeoLocatedAgent):
         Serialize the customer state used by the simulator and frontend.
 
         Extends the geolocated-agent representation with the requested
-        destination.
+        destination, which may be unset for a dynamic itinerary.
 
         Returns:
             dict: Serializable customer state.
         """
         data = super().to_json()
         data.update({
-            "dest": [float("{0:.6f}".format(coord)) for coord in self.customer_dest],
+            "dest": (None if self.customer_dest is None else
+                     [float("{0:.6f}".format(coord)) for coord in self.customer_dest]),
         })
         return data
 
@@ -186,7 +187,7 @@ class TravelBehaviour(CyclicBehaviour):
     async def run(self):
         """
             Continuously runs, checking for messages from the transport. Upon receiving information
-            (such as new coordinates or status), it updates the customer’s position.
+            (such as new coordinates or status), it updates the position of the customer.
         """
         try:
             msg = await self.receive(timeout=5)

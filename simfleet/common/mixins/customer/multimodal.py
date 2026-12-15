@@ -74,6 +74,8 @@ class MultiModalMixin:
             raise RuntimeError("Complete and clean the previous modal step first.")
 
         profile = resolve_strategy_profile(step.strategy_class, type(self))
+        if profile.requires_destination_plan:
+            raise ValueError("An itinerary orchestrator cannot be used as a modal step.")
         if profile != step.strategy_profile:
             raise ValueError("DestinationStep does not match the strategy's declared profile.")
         strategy = step.strategy_class()
