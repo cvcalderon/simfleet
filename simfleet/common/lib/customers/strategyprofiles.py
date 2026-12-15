@@ -41,11 +41,11 @@ class StrategyProfile:
         return template
 
 
-def resolve_strategy_profile(strategy_class):
+def resolve_strategy_profile(strategy_class, agent_class=None):
     """Return the profile declared or inherited by an executable behaviour.
 
     A SPADE State is an internal FSM component, not a standalone strategy.
-    The factory validates compatibility with the chosen customer separately.
+    When a customer class is supplied, check its declared capabilities.
     """
     if not isinstance(strategy_class, type):
         raise TypeError("Customer strategy must be a class.")
@@ -62,4 +62,12 @@ def resolve_strategy_profile(strategy_class):
             f"{strategy_class.__module__}.{strategy_class.__qualname__} "
             "must declare a StrategyProfile."
         )
+    if agent_class is not None:
+        for capability in profile.capabilities:
+            if not issubclass(agent_class, capability):
+                raise ValueError(
+                    f"{agent_class.__name__} cannot execute "
+                    f"{strategy_class.__name__}: missing capability "
+                    f"{capability.__name__}."
+                )
     return profile

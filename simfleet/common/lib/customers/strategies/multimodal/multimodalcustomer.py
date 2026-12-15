@@ -29,179 +29,47 @@ class MultiModalState(State):
     """
 
     async def on_start(self):
+        """Clear the previous transition before reusing this state."""
         self.next_state = None
 
 class PrepareModalityState(MultiModalState):
-    """
-    Prepare and launch the strategy associated with the current
-    multimodal destination step.
-    """
+    """Launch the current step of the default ordered itinerary."""
 
     async def run(self):
-
-        step = (
-            self.agent.get_current_destination_step()
-        )
-
+        """Delegate execution and enter the wait state."""
+        step = self.agent.get_current_destination_step()
         if step is None:
             return
-
-        #
-        # Activate the current itinerary destination.
-        #
-
-        self.agent.customer_dest = (
-            step.destination
-        )
-
-        self.agent.set_fleet_type(
-            step.fleet_type
-        )
-
-        #
-        # Shared state from the previous modality must not be reused.
-        #
-
-        self.agent.set_fleetmanagers(
-            None
-        )
-
-        self.agent.status = None
-
-        #
-        # Strategy information was already resolved by CustomerFactory.
-        #
-
-        profile = (
-            step.strategy_profile
-        )
-
-        strategy = (
-            step.strategy_class()
-        )
-
-        template = (
-            profile.build_template()
-        )
-
-        # Record the active stage before SPADE schedules its execution.
-        self.agent.set_active_strategy(strategy, profile)
-        self.agent.add_behaviour(strategy, template)
-
-        self.set_next_state(
-            WAIT_MODALITY
-        )
+        self.agent.start_modal_step(step)
+        self.set_next_state(WAIT_MODALITY)
 
 
 class WaitModalityState(MultiModalState):
-    """
-    Wait until the active modal strategy completes the current trip.
-    """
+    """Apply the default policy to the completed stage's result."""
 
     async def run(self):
-
-        strategy = (
-            self.agent.active_strategy
-        )
-
-        profile = (
-            self.agent.active_strategy_profile
-        )
-
-        if strategy is None or profile is None:
-            raise RuntimeError(
-                "WAIT_MODALITY requires an active strategy "
-                "and strategy profile."
-            )
-
-        #
-        # Suspend this FSM until the modal strategy has fully terminated.
-        #
-
-        result = await self.agent.wait_modal_completion()
-
-        #
-        # The modal behaviour has completed its SPADE lifecycle.
-        #
-        # Keep the profile until WAIT_DESTINATION performs
-        # the modality-specific reset.
-        #
-
-        self.agent.clear_active_strategy()
-
-        #
-        # A finished behaviour is not necessarily a successful trip.
-        #
-
+        """Continue only on success; otherwise stop the customer."""
+        result = await self.agent.wait_modal_step()
         if result is not ModalResult.SUCCESS:
             await self.agent.stop()
             return
+        self.set_next_state(WAIT_DESTINATION)
 
-        self.set_next_state(
-            WAIT_DESTINATION
-        )
 
 class WaitDestinationState(MultiModalState):
-    """
-    Apply destination dwell time, clean the completed modality
-    context and advance the itinerary.
-    """
+    """Apply dwell time and advance the default ordered itinerary."""
 
     async def run(self):
-
-        step = (
-            self.agent.get_current_destination_step()
-        )
-
+        """Clean the completed stage and select the next itinerary step."""
+        step = self.agent.get_current_destination_step()
         if step is None:
             return
-
-        #
-        # Remain at the reached destination for the configured time.
-        #
-
         if step.dwell_time > 0:
-            await asyncio.sleep(
-                step.dwell_time
-            )
-
-        #
-        # Clean transient state from the completed modality and movement.
-        #
-
-        self.agent.reset_active_modality_context()
-        self.agent.reset_movement_context()
-
-        #
-        # FleetManager discovery belongs to the active modality.
-        #
-
-        self.agent.set_fleetmanagers(
-            None
-        )
-
-        #
-        # Advance the itinerary only after the completed modality
-        # has been fully cleaned.
-        #
-
+            await asyncio.sleep(step.dwell_time)
+        self.agent.cleanup_modal_step()
         self.agent.advance_destination()
-
-        #
-        # The completed StrategyProfile is no longer required.
-        #
-
-        self.agent.clear_active_strategy_profile()
-
-        #
-        # Prepare another modality only when another destination exists.
-        # Otherwise, no next state means natural FSM termination.
-        #
-
         if self.agent.has_current_destination():
-            self.set_next_state(
-                PREPARE_MODALITY
-            )
+            self.set_next_state(PREPARE_MODALITY)
 
 # ==================================================================
 # ------------------ Multimodal strategy FSM -----------------------
@@ -225,6 +93,7 @@ class FSMMultiModalCustomerStrategyBehaviour(
     )
 
     def setup(self):
+        """Register the three states and their original transitions."""
 
         #
         # States

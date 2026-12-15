@@ -2,10 +2,9 @@
 
 from enum import Enum
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
+from simfleet.common.lib.customers.strategyprofiles import (
+    StrategyProfile, resolve_strategy_profile,
+)
 
 
 class ModalResult(Enum):
@@ -21,9 +20,8 @@ class DestinationStep:
     """
     Resolved itinerary step executed by a customer with MultiModalMixin.
 
-    CustomerFactory resolves the strategy class and StrategyProfile before
-    runtime orchestration begins, so the multimodal FSM does not perform
-    dynamic strategy discovery for each leg.
+    CustomerFactory or a custom orchestrator resolves the strategy class and
+    StrategyProfile before execution. The class may also be chosen at runtime.
 
     Attributes:
         id (str): Identifier of the itinerary step.
@@ -50,11 +48,11 @@ class DestinationStep:
 
 
 class MultiModalMixin:
-    """Provide itinerary state and the current modal completion operations.
+    """Provide itinerary state and reusable sequential modal execution.
 
     Initialize explicitly after the Customer/Pedestrian infrastructure. The
     existing movement reset expects pedestrian and movable state. This mixin
-    does not instantiate agents, select concrete modalities or launch strategies.
+    does not instantiate agents or choose concrete modalities or itinerary policy.
     Modal outcomes use the active SPADE behaviour exit code and join contract.
     """
 
@@ -64,6 +62,50 @@ class MultiModalMixin:
         self.active_strategy_profile = None
         self.destination_plan = []
         self.current_destination_index = 0
+
+    def start_modal_step(self, step: DestinationStep):
+        """Launch one resolved stage without advancing the itinerary.
+
+        Check compatibility before changing the customer context. A previous
+        stage must have terminated and been cleaned before another is started.
+        The supplied step may come from a static plan or a runtime decision.
+        """
+        if self.active_strategy is not None or self.active_strategy_profile is not None:
+            raise RuntimeError("Complete and clean the previous modal step first.")
+
+        profile = resolve_strategy_profile(step.strategy_class, type(self))
+        if profile != step.strategy_profile:
+            raise ValueError("DestinationStep does not match the strategy's declared profile.")
+        strategy = step.strategy_class()
+        template = profile.build_template()
+
+        self.customer_dest = step.destination
+        self.set_fleet_type(step.fleet_type)
+        self.set_fleetmanagers(None)
+        self.status = None
+        self.set_active_strategy(strategy, profile)
+        self.add_behaviour(strategy, template)
+
+    async def wait_modal_step(self) -> ModalResult:
+        """Await the active stage and release its behaviour, retaining its profile."""
+        if self.active_strategy is None or self.active_strategy_profile is None:
+            raise RuntimeError("No active modal strategy and profile.")
+        result = await self.wait_modal_completion()
+        self.clear_active_strategy()
+        return result
+
+    def cleanup_modal_step(self):
+        """Reset a terminated stage without selecting or advancing the itinerary.
+
+        The caller decides when cleanup is safe. This resets the existing
+        context, not auxiliary behaviours or outstanding remote services.
+        """
+        if self.active_strategy is not None or self.active_strategy_profile is None:
+            raise RuntimeError("Wait for the active modal step before cleanup.")
+        self.reset_active_modality_context()
+        self.reset_movement_context()
+        self.set_fleetmanagers(None)
+        self.clear_active_strategy_profile()
 
     def reset_movement_context(self):
         """
@@ -105,10 +147,8 @@ class MultiModalMixin:
 
         if reset_method is None:
             raise RuntimeError(
-                "Reset method '{}' is not available in "
-                "MultiModalCustomerAgent.".format(
-                    reset_method_name
-                )
+                f"Reset method {reset_method_name!r} is not available "
+                f"in {type(self).__name__}."
             )
 
         reset_method()

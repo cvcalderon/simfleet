@@ -376,19 +376,6 @@ class TransportFactory(Factory):
 class CustomerFactory(Factory):
     """Configure customer models and their declared strategy requirements."""
 
-    @staticmethod
-    def _resolve_strategy(agent_class, strategy_class):
-        """Resolve a strategy profile and check its required capabilities."""
-        profile = resolve_strategy_profile(strategy_class)
-        for capability in profile.capabilities:
-            if not issubclass(agent_class, capability):
-                raise ValueError(
-                    f"{agent_class.__name__} cannot execute "
-                    f"{strategy_class.__name__}: missing capability "
-                    f"{capability.__name__}."
-                )
-        return profile
-
     @classmethod
     def _resolve_destination_plan(cls, agent_class, destinations):
         """Resolve ordered itinerary steps, allowing stages without a fleet."""
@@ -410,7 +397,7 @@ class CustomerFactory(Factory):
                 raise ValueError(f"Multimodal destination {index} has no strategy.")
 
             strategy_class = load_class(strategy_path)
-            profile = cls._resolve_strategy(agent_class, strategy_class)
+            profile = resolve_strategy_profile(strategy_class, agent_class)
             plan.append(DestinationStep(
                 id=step.get("id", f"destination_{index}"),
                 destination=destination,
@@ -452,8 +439,8 @@ class CustomerFactory(Factory):
         """Create a customer after resolving its strategy and itinerary.
 
         The model, top-level strategy and each modal strategy are resolved
-        before constructing the agent. Required capabilities are checked once
-        against the model class. Constructor options are forwarded unchanged.
+        before constructing the agent. Required capabilities are checked
+        against the model class before instantiation. Constructor options are forwarded unchanged.
         A fleet is optional; the active strategy owns its operational needs.
         The concrete multimodal model is still recognized until M05 extracts
         the common orchestration capability.
@@ -475,7 +462,7 @@ class CustomerFactory(Factory):
             )
 
         strategy_class = load_class(strategy) if isinstance(strategy, str) else default_strategy
-        cls._resolve_strategy(agent_class, strategy_class)
+        resolve_strategy_profile(strategy_class, agent_class)
         destination_plan = (
             cls._resolve_destination_plan(agent_class, destinations)
             if is_multimodal_customer else None
@@ -850,4 +837,3 @@ class VehicleFactory(Factory):
             agent.set_speed(speed)
 
         return agent
-
