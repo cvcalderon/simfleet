@@ -683,6 +683,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                             self.agent.name, transport_id
                         )
                     )
+                    self.agent.end_travel()
                     if content.get("terminal_status") == "failed":
                         if self.mark_service_failed(content.get("failure_reason")):
                             self.agent.clear_taxi_transport()
@@ -724,6 +725,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
             if status == TRANSPORT_IN_CUSTOMER_PLACE:
                 if not self.mark_service_started(transport_id):
                     return
+                self.agent.begin_travel(transport_id, context["service_id"])
                 self.agent.status = CUSTOMER_IN_TRANSPORT
                 logger.info(
                     "Agent[{}]: The agent in transport.".format(self.agent.name)
@@ -732,6 +734,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                 return
 
             if status == CUSTOMER_IN_DEST:
+                await self.agent.finish_travel(content["location"])
                 self.agent.status = CUSTOMER_IN_DEST
                 if not self.complete_service():
                     if self.agent.should_stop_completed_modal_strategy():

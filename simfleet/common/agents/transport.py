@@ -96,7 +96,7 @@ class TransportAgent(VehicleAgent):
         return status
 
 
-    def add_customer_in_transport(self, customer_id, origin=None, dest=None):
+    def add_customer_in_transport(self, customer_id, origin=None, dest=None, *, service_id, boarding_key=None):
         """
             Adds a customer to the current transport and tracks their origin and destination.
 
@@ -104,11 +104,18 @@ class TransportAgent(VehicleAgent):
                 customer_id (str): The ID of the customer.
                 origin (list, optional): The starting point of the customer.
                 dest (list, optional): The destination of the customer.
+                service_id (str): Canonical passenger service identifier.
+                boarding_key (str, optional): Identifier of the current boarding.
         """
         if customer_id is not str:
             customer_id = str(customer_id)
 
-        self.get("current_customer")[str(customer_id)] = {"origin": origin, "dest": dest}
+        if not isinstance(service_id, str) or not service_id:
+            raise ValueError("An onboard customer requires a service_id.")
+        self.get("current_customer")[str(customer_id)] = {
+            "origin": origin, "dest": dest,
+            "service_id": service_id, "boarding_key": boarding_key,
+        }
 
         self.num_assignments += 1
 
@@ -150,12 +157,17 @@ class TransportAgent(VehicleAgent):
         await super().set_position(coords)
         self.set("current_pos", coords)
 
-        if len(self.get("current_customer")) > 0:
-            for key, item in self.get("current_customer").items():
-                await self.inform_customer_moving(
-                    customer_id=key, status=CUSTOMER_LOCATION,
-                    data={"location": self.get("current_pos")}
-                )
+        # Snapshot the position and each passenger identity before network I/O.
+        # A later boarding must not relabel an already prepared position update.
+        updates = [
+            (key, {"location": coords, "service_id": item["service_id"],
+                   "boarding_key": item["boarding_key"]})
+            for key, item in self.get("current_customer").items()
+        ]
+        for key, data in updates:
+            await self.inform_customer_moving(
+                customer_id=key, status=CUSTOMER_LOCATION, data=data
+            )
 
     def to_json(self):
         data = super().to_json()

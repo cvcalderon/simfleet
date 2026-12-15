@@ -834,6 +834,9 @@ class StationSharingStrategyBehaviour(State):
             performative
         )
 
+        content = dict(content or {})
+        if content.get("status") == CUSTOMER_IN_DEST:
+            content["location"] = self.agent.get_position()
         msg.body = json.dumps(
             self._service_message_content(content)
         )
@@ -1053,6 +1056,7 @@ class StationSharingWaitingState(
             customer_id=customer_id,
             origin=origin,
             dest=dest,
+            service_id=self.get_service_context()["service_id"],
         )
         self.agent.set_registration(False)
 

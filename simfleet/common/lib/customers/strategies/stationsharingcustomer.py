@@ -811,6 +811,7 @@ class StationSharingCustomerInStationState(
             content
         )
 
+        self.agent.begin_travel(transport_id, content["service_id"])
         await self.send(
             msg
         )
@@ -925,6 +926,7 @@ class StationSharingCustomerInTransportState(
 
         performative = msg.get_metadata("performative")
         if performative == REFUSE_PERFORMATIVE:
+            self.agent.end_travel()
             reason = content.get("failure_reason") or content.get("reason")
             operation = content.get("failure_operation")
             if reason == "no_slots_available" or operation == "drop":
@@ -959,6 +961,8 @@ class StationSharingCustomerInTransportState(
         if status != CUSTOMER_IN_DEST:
             self.set_next_state(CUSTOMER_IN_TRANSPORT)
             return
+
+        await self.agent.finish_travel(content["location"])
 
         # Zero-distance rides can reach destination without an intermediate
         # CUSTOMER_IN_TRANSPORT notification, so mirror the start here too.
@@ -1105,6 +1109,7 @@ class StationSharingCustomerInDestState(
     async def on_start(self):
         """Clear selection state and emit the canonical terminal service outcome."""
         await super().on_start()
+        self.agent.end_travel()
         self.agent.status = CUSTOMER_IN_DEST
         self.agent.clear_sharing_transport()
         self.agent.clear_sharing_station_candidates()

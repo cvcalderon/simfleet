@@ -154,6 +154,7 @@ async def _inform_transport_arrival(behaviour):
         )
     )
 
+    behaviour.agent.begin_travel(transport_id, behaviour.get_service_context()["service_id"])
     await behaviour.send(msg)
 
 
@@ -171,6 +172,7 @@ async def _fail_and_stop(behaviour, failure_reason):
         failure_reason (str): Canonical failure reason.
 
     """
+    behaviour.agent.end_travel()
     behaviour.discard_pending_movement()
     behaviour.fail_service(failure_reason)
     behaviour.clear_service_context()
@@ -990,6 +992,7 @@ class SharingCustomerInTransportState(
 
         performative = msg.get_metadata("performative")
         if performative == CANCEL_PERFORMATIVE:
+            self.agent.end_travel()
             reason = content.get("failure_reason") or "transport_cancelled_service"
             self.fail_service(reason)
             self.clear_service_context()
@@ -1012,6 +1015,7 @@ class SharingCustomerInTransportState(
             # The zero-distance service path may jump directly to destination,
             # so mirror the transport's start before closing the user service.
             self.mark_service_started(transport_id)
+            await self.agent.finish_travel(content["location"])
             if not self.complete_service():
                 await _fail_and_stop(self, "terminal_state_error")
                 return

@@ -92,9 +92,12 @@ class MultiModalMixin:
         """Await the stage and its auxiliary movements, retaining its profile."""
         if self.active_strategy is None or self.active_strategy_profile is None:
             raise RuntimeError("No active modal strategy and profile.")
+
         result = await self.wait_modal_completion()
+        self.end_travel()
         await self.stop_movement()
         self.clear_active_strategy()
+
         return result
 
     def cleanup_modal_step(self):

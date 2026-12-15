@@ -50,6 +50,7 @@ class PublicTransportCustomerWaitingToMoveState(PublicTransportCustomerStrategyB
 
     async def run(self):
         """Plan a journey if necessary; otherwise dispatch the current leg. Retry missing managers, unsuccessful requests and unsupported leg types."""
+        self.agent.end_travel()
         if self.agent.get_public_transport_journey() is None:
             fleetmanagers = await self.discover_public_transport_fleetmanagers()
             if not fleetmanagers:
@@ -226,6 +227,7 @@ class PublicTransportCustomerJourneyFailedState(PublicTransportCustomerStrategyB
 
         No next state is selected.
         """
+        self.agent.end_travel()
         self.agent.clear_public_transport_vehicle()
         self.agent.clear_public_transport_waiting_pattern()
         self.agent.pedestrian_dest = None
@@ -787,6 +789,7 @@ class PublicTransportCustomerInDestState(PublicTransportCustomerStrategyBehaviou
         The canonical service context is cleared only after terminal processing has
         occurred.
         """
+        self.agent.end_travel()
         self.agent.clear_public_transport_vehicle()
         self.agent.clear_public_transport_waiting_pattern()
         self.agent.pedestrian_dest = None

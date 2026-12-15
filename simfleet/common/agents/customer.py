@@ -40,6 +40,7 @@ class CustomerAgent(GeoLocatedAgent):
 
         self.customer_dest = None
         self.fleetmanagers = None
+        self._travel_context = None
 
 
     async def setup(self):
@@ -118,6 +119,39 @@ class CustomerAgent(GeoLocatedAgent):
         super().set_position(coords)
         self.set("current_pos", coords)
 
+    def begin_travel(self, transport_id, service_id, boarding_key=None):
+        """Authorize position updates from one passenger service and boarding.
+
+        Use the existing service identifier and, for journeys with several
+        boardings, the existing boarding key. A resource-qualified sender is
+        normalized to its bare JID. Autonomous movement has no authorization.
+        """
+        transport_id = self.bare_jid(transport_id)
+        if not transport_id or not isinstance(service_id, str) or not service_id:
+            raise ValueError("Travel requires a transport JID and service_id.")
+        self._travel_context = (transport_id, service_id, boarding_key)
+
+    def end_travel(self):
+        """Revoke authorization without changing the current physical position."""
+        self._travel_context = None
+
+    async def finish_travel(self, position):
+        """Revoke travel updates and synchronize the correlated arrival position.
+
+        The caller must first validate the terminal service notification.
+        """
+        self.end_travel()
+        await self.set_position(position)
+
+    async def update_travel_position(self, sender, content):
+        """Apply one position update only for the authorized passenger service."""
+        identity = (self.bare_jid(sender), content.get("service_id"),
+                    content.get("boarding_key"))
+        if self._travel_context is None or identity != self._travel_context:
+            return False
+        await self.set_position(content["location"])
+        return True
+
     def to_json(self):
         """
         Serialize the customer state used by the simulator and frontend.
@@ -170,12 +204,10 @@ class CustomerAgent(GeoLocatedAgent):
 
 
 class TravelBehaviour(CyclicBehaviour):
-    """
-    The TravelBehaviour class manages the movement of the customer agent. It triggers when the assigned
-    transport informs the customer about its arrival and continues until the customer reaches their destination.
+    """Receive travel-position updates for the currently authorized passenger service.
 
-    Attributes:
-        timeout (int): The timeout value for receiving a message from the transport.
+    The common customer context correlates each update independently of the
+    concrete mobility strategy. Autonomous movement requires no travel sender.
     """
 
     async def on_start(self):
@@ -198,8 +230,7 @@ class TravelBehaviour(CyclicBehaviour):
             if "status" in content:
                 status = content["status"]
                 if status == CUSTOMER_LOCATION:
-                    coords = content["location"]
-                    await self.agent.set_position(coords)
+                    await self.agent.update_travel_position(msg.sender, content)
         except CancelledError:
             logger.debug("Cancelling async tasks...")
         except Exception as e:

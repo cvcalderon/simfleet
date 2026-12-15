@@ -1344,6 +1344,10 @@ class PublicTransportCustomerStrategyBehaviour(
                 )
             )
             return None
+        if content.get('boarding_key') != self.agent.get_public_transport_boarding_key(
+            pattern_id, origin_stop_id, destination_stop_id
+        ):
+            return None
         return (performative, content)
 
     def register_boarding_service(
@@ -1356,7 +1360,8 @@ class PublicTransportCustomerStrategyBehaviour(
         destination_stop_id,
     ):
         """Mirror the vehicle-owned assignment and emit the customer-owned first service start. Later transfers retain the original service ID."""
-        boarding_key = content.get('boarding_key')
+        boarding_key = content['boarding_key']
+        self.agent.begin_travel(expected_vehicle, content['service_id'], boarding_key)
         self.mark_service_assigned(expected_vehicle, boarding_key=boarding_key)
         self.start_service(
             expected_vehicle,
@@ -1419,10 +1424,17 @@ class PublicTransportCustomerStrategyBehaviour(
             return None
         if informed_stop != destination_stop_id:
             return None
+        leg = self.agent.get_public_transport_current_leg()
+        details = self.agent.get_public_transport_leg_details(leg) if leg else None
+        if details is None or content.get('boarding_key') != self.agent.get_public_transport_boarding_key(
+            pattern_id, details['origin_stop_id'], destination_stop_id
+        ):
+            return None
         return content
 
     async def synchronise_arrival_position(self, destination_stop):
         """Synchronise the physical customer position with the planned destination-stop coordinates when present."""
+        self.agent.end_travel()
         destination_position = destination_stop.get('position')
         if destination_position is not None:
             await self.agent.set_position(destination_position)

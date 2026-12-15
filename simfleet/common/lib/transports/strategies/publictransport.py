@@ -570,6 +570,7 @@ class PublicTransportStrategyBehaviour(
 
                     "stop":
                         self.agent.current_stop,
+                    "boarding_key": self.agent.get("current_customer")[customer_id]["boarding_key"],
                 },
                 context["service_id"],
                 user_id=customer_id,
@@ -803,14 +804,6 @@ class PublicTransportStrategyBehaviour(
             )
         )
 
-        self.agent.add_customer_in_transport(
-            customer_id,
-            origin=self.agent.current_stop,
-            dest=destination_stop,
-        )
-
-        self.agent.current_capacity -= 1
-
         boarding_key = content.get(
             "boarding_key"
         )
@@ -822,6 +815,15 @@ class PublicTransportStrategyBehaviour(
                 self.agent.current_stop,
                 destination_stop,
             )
+
+        self.agent.add_customer_in_transport(
+            customer_id,
+            origin=self.agent.current_stop,
+            dest=destination_stop,
+            service_id=service_id,
+            boarding_key=boarding_key,
+        )
+        self.agent.current_capacity -= 1
 
         self.assign_service(
             service_id,
@@ -854,7 +856,7 @@ class PublicTransportStrategyBehaviour(
 
         reply.body = json.dumps(
             self.add_service_identifiers(
-                content,
+                {**content, "boarding_key": boarding_key},
                 service_id,
                 user_id=customer_id,
             )

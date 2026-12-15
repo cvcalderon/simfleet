@@ -1040,6 +1040,8 @@ class DeliveryStrategyBehaviour(State):
         msg.set_metadata("protocol", REQUEST_PROTOCOL)
         msg.set_metadata("performative", INFORM_PERFORMATIVE)
         data["status"] = status
+        if status == CUSTOMER_IN_DEST:
+            data["location"] = self.agent.get_position()
         msg.body = json.dumps(data)
         await self.send(msg)
 
@@ -1606,7 +1608,8 @@ class DeliveryArrivedAtCustomerState(DeliveryStrategyBehaviour):
                         )
 
                         self.agent.add_customer_in_transport(
-                            customer_id=customer_id, dest=dest
+                            customer_id=customer_id, dest=dest,
+                            service_id=self.get_service_context()["service_id"],
                         )
                         if not self.start_service(self.agent.jid):
                             raise RuntimeError("Unable to emit Delivery service start.")

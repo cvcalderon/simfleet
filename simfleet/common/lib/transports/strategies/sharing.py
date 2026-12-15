@@ -795,7 +795,8 @@ class SharingStrategyBehaviour(State):
             dest: Customer destination.
         """
         self.agent.add_customer_in_transport(
-            customer_id=customer_id, origin=origin, dest=dest
+            customer_id=customer_id, origin=origin, dest=dest,
+            service_id=self.get_service_context()["service_id"],
         )
 
         if not self.agent.is_customer_in_transport():
@@ -945,6 +946,8 @@ class SharingStrategyBehaviour(State):
         )
 
         data["status"] = status
+        if status == CUSTOMER_IN_DEST:
+            data["location"] = self.agent.get_position()
 
         msg.body = json.dumps(
             self._service_message_content(data)
@@ -1315,6 +1318,7 @@ class SharingBookedState(SharingStrategyBehaviour):
             customer_id=customer_id,
             origin=origin,
             dest=dest,
+            service_id=self.get_service_context()["service_id"],
         )
         self.agent.remove_assigned_customer()
 
