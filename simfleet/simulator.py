@@ -565,65 +565,65 @@ class SimulatorAgent(Agent):
                             )
                             await asyncio.sleep(0.5)
 
-                            # Fleet Managers.
-                            for manager in (self.agent.manager_agents.values()):
-                                manager.run_strategy()
-                                logger.debug(
-                                    "Running strategy {} to manager {}".format(
-                                        manager.strategy,
-                                        manager.name
-                                    )
+                        # Fleet Managers.
+                        for manager in (self.agent.manager_agents.values()):
+                            manager.run_strategy()
+                            logger.debug(
+                                "Running strategy {} to manager {}".format(
+                                    manager.strategy,
+                                    manager.name
                                 )
+                            )
 
-                            # Stations.
-                            for station in (self.agent.station_agents.values()):
-                                station.run_strategy()
-                                logger.debug(
-                                    "Running strategy {} to station {}".format(
-                                        station.strategy,
-                                        station.name
-                                    )
+                        # Stations.
+                        for station in (self.agent.station_agents.values()):
+                            station.run_strategy()
+                            logger.debug(
+                                "Running strategy {} to station {}".format(
+                                    station.strategy,
+                                    station.name
                                 )
+                            )
 
-                            # Transport Stops.
-                            for stop in (self.agent.bus_stop_agents.values()):
-                                stop.run_strategy()
-                                logger.debug(
-                                    "Running strategy {} to stop {}".format(
-                                        stop.strategy,
-                                        stop.name
-                                    )
+                        # Transport Stops.
+                        for stop in (self.agent.bus_stop_agents.values()):
+                            stop.run_strategy()
+                            logger.debug(
+                                "Running strategy {} to stop {}".format(
+                                    stop.strategy,
+                                    stop.name
                                 )
+                            )
 
-                            # Transports.
-                            for transport in (self.agent.transport_agents.values()):
-                                transport.run_strategy()
-                                logger.debug(
-                                    "Running strategy {} to transport {}".format(
-                                        transport.strategy,
-                                        transport.name
-                                    )
+                        # Transports.
+                        for transport in (self.agent.transport_agents.values()):
+                            transport.run_strategy()
+                            logger.debug(
+                                "Running strategy {} to transport {}".format(
+                                    transport.strategy,
+                                    transport.name
                                 )
+                            )
 
-                            # Vehicles.
-                            for vehicle in (self.agent.vehicle_agents.values()):
-                                vehicle.run_strategy()
-                                logger.debug(
-                                    "Running strategy {} to vehicle {}".format(
-                                        vehicle.strategy,
-                                        vehicle.name
-                                    )
+                        # Vehicles.
+                        for vehicle in (self.agent.vehicle_agents.values()):
+                            vehicle.run_strategy()
+                            logger.debug(
+                                "Running strategy {} to vehicle {}".format(
+                                    vehicle.strategy,
+                                    vehicle.name
                                 )
+                            )
 
-                            # Customers.
-                            for customer in (self.agent.customer_agents.values()):
-                                customer.run_strategy()
-                                logger.debug(
-                                    "Running strategy {} to customer {}".format(
-                                        customer.strategy,
-                                        customer.name
-                                    )
+                        # Customers.
+                        for customer in (self.agent.customer_agents.values()):
+                            customer.run_strategy()
+                            logger.debug(
+                                "Running strategy {} to customer {}".format(
+                                    customer.strategy,
+                                    customer.name
                                 )
+                            )
 
                     self.agent.simulation_running = True
                     self.agent.simulation_init_time = time.time()
