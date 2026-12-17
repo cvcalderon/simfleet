@@ -26,7 +26,7 @@ from simfleet.utils.routing import request_path as async_request_path
 
 from simfleet.config.settings import set_default_strategies, set_default_metrics
 
-from simfleet.utils.statistics import Log
+from simfleet.metrics.events import Log
 
 from simfleet.communications.protocol import (
     REQUEST_PERFORMATIVE,

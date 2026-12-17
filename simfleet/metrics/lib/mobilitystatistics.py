@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from simfleet.metrics.basestatistics import BaseStatisticsClass
-from simfleet.utils.statistics import Log
+from simfleet.metrics.events import Log
 
 logger = logging.getLogger(__name__)
 
