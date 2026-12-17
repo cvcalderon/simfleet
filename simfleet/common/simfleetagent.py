@@ -10,7 +10,7 @@ from slixmpp import JID
 
 from simfleet.utils.helpers import distance_in_meters
 
-from simfleet.metrics.events import StatisticsStore
+from simfleet.utils.events import StatisticsStore
 from spade.presence import PresenceInfo, PresenceType, PresenceShow
 from simfleet.communications.protocol import REGISTER_PROTOCOL, INFORM_PERFORMATIVE
 

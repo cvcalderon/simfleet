@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from simfleet.metrics.events import Log
+from simfleet.utils.events import Log
 
 
 # Base class (parent)

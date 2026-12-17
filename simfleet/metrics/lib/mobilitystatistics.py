@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from simfleet.metrics.basestatistics import BaseStatisticsClass
-from simfleet.metrics.events import Log
+from simfleet.utils.events import Log
 
 logger = logging.getLogger(__name__)
 
@@ -110,41 +110,52 @@ class MobilityStatisticsClass(BaseStatisticsClass):
     # ------------------------------------------------------------------
 
     def run(self, events_log: Log) -> None:
+        """Calculate, export and print schema-1.0 mobility metrics.
+
+        Preserve the Simulator entry point and the six modality output files.
         """
-        Process a completed event Log and export schema-1.0 mobility metrics.
+        self.calculate(events_log)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        for modality, result in self.results.items():
+            try:
+                self.export_to_json(
+                    result,
+                    str(self.output_dir / self.OUTPUT_FILES[modality]),
+                )
+            except OSError as exc:
+                self._warn(
+                    "Could not export modality {} to JSON: {}.".format(modality, exc)
+                )
+        self.print_stats()
 
-        Canonical events are filtered and ordered first. The resulting collection is
-        then processed independently for every supported modality so malformed data
-        in one modality does not prevent the others from being exported.
+    def calculate(self, events_log: Log) -> Dict[str, Dict[str, Any]]:
+        """Return modality metrics without writing files or printing summaries.
 
-        One JSON document is generated for every supported modality, including
-        modalities with no valid events.
-
-        Args:
-            events_log (Log): Completed global SimFleet event Log.
+        Reset results and data-quality warnings for each calculation. The input
+        Log is not modified. The returned mapping is also stored in ``results``.
+        Warnings remain available on ``data_quality_warnings`` and in logging.
+        As in the original processor, unexpected modality errors are logged and
+        produce an empty result for that modality while others are processed.
         """
         self.data_quality_warnings = []
+        self.results = {}
         canonical_events = self._canonical_events(events_log)
         simulation_id = self._resolve_simulation_id(canonical_events)
 
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.results = {}
+        events_by_modality: Dict[str, List[Any]] = {modality: [] for modality in self.MODALITIES}
+        for event in canonical_events:
+            events_by_modality[self._details(event)["modality"]].append(event)
 
-        for modality in self.MODALITIES:
-            events = [
-                event
-                for event in canonical_events
-                if self._details(event).get("modality") == modality
-            ]
+        for modality, events in events_by_modality.items():
             try:
                 result = self._build_modality_result(
                     modality=modality,
                     events=events,
                     simulation_id=simulation_id,
                 )
-            except Exception as exc:  # keep other modality exports alive on bad data
+            except Exception as exc:  # preserve partial modality results
                 self._warn(
-                    "Failed to process modality {}: {}. Exporting an empty result.".format(
+                    "Failed to process modality {}: {}. Returning an empty result.".format(
                         modality, exc
                     )
                 )
@@ -155,17 +166,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
                     simulation_id=simulation_id,
                 )
             self.results[modality] = result
-            try:
-                self.export_to_json(
-                    result,
-                    str(self.output_dir / self.OUTPUT_FILES[modality]),
-                )
-            except OSError as exc:
-                self._warn(
-                    "Could not export modality {} to JSON: {}.".format(modality, exc)
-                )
-
-        self.print_stats()
+        return self.results
 
     def export_to_json(self, json_data: dict, file_path: str) -> None:
         """
@@ -196,7 +197,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         """
         Print a compact service-lifecycle summary for every modality.
 
-        No output is produced before ``run()`` has populated ``results``.
+        No output is produced before ``calculate()`` has populated ``results``.
         """
         if not self.results:
             return
@@ -340,7 +341,8 @@ class MobilityStatisticsClass(BaseStatisticsClass):
             Are accepted only for ``electric_taxi`` and require
             ``charging_id``, ``transport_id``, and ``station_id``.
 
-        Accepted events are sorted chronologically. The method also reports when
+        Accepted events are sorted chronologically and identified duplicate Public
+        Transport assignments are removed. The method also reports when
         one ``service_id`` appears in more than one modality.
 
         Args:
@@ -431,7 +433,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
             canonical.append((index, event))
 
         canonical.sort(key=self._event_sort_key)
-        ordered = [event for _, event in canonical]
+        ordered = self._deduplicate_boardings([event for _, event in canonical])
 
         service_modalities: Dict[str, str] = {}
         for event in ordered:
@@ -448,6 +450,39 @@ class MobilityStatisticsClass(BaseStatisticsClass):
                     )
                 )
         return ordered
+
+    def _deduplicate_boardings(self, events: List[Any]) -> List[Any]:
+        """Keep the first canonical assignment for each identified PT boarding.
+
+        Native events may omit the protocol boarding_key. Reconstruct it only
+        when all four native components are present. Unidentified assignments
+        are retained because their identity cannot be established. Distinct
+        services and legs remain distinct; duplicate/conflicting assignments
+        for one identity generate a warning. The source events are untouched.
+        """
+        seen = set()
+        retained = []
+        for event in events:
+            details = self._details(event)
+            if event.event_type == "service_assigned" and details.get("modality") == "public_transport":
+                key = details.get("boarding_key")
+                if not isinstance(key, str) or not key:
+                    parts = [details.get(field) for field in
+                             ("leg_index", "pattern_id", "origin_stop", "destination_stop")]
+                    if (isinstance(parts[0], int) and not isinstance(parts[0], bool)
+                            and parts[0] >= 0
+                            and all(isinstance(part, str) and part for part in parts[1:])):
+                        key = "{}:{}:{}:{}".format(*parts)
+                    else:
+                        key = None
+                if key is not None:
+                    identity = (str(details["service_id"]), key)
+                    if identity in seen:
+                        self._warn("Public transport service {} has duplicate boarding {}; first assignment retained.".format(*identity))
+                        continue
+                    seen.add(identity)
+            retained.append(event)
+        return retained
 
     def _resolve_simulation_id(self, events: Iterable[Any]) -> Optional[str]:
         """
@@ -729,189 +764,208 @@ class MobilityStatisticsClass(BaseStatisticsClass):
 
         records = []
         for service_id in sorted(service_events):
-            lifecycle = service_events[service_id]
-            requests = [event for event in lifecycle if event.event_type == "service_requested"]
-            if not requests:
-                self._warn(
-                    "Service {} ({}) has lifecycle events but no service_requested; not published.".format(
-                        service_id, modality
-                    )
+            record = self._build_user_service(
+                modality, service_id, service_events[service_id],
+                movement_events.get(service_id, []),
+            )
+            if record is not None:
+                records.append(record)
+
+        return records
+
+    def _build_user_service(
+        self, modality: str, service_id: str,
+        lifecycle: List[Any], service_movements: List[Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Reconstruct one service from its grouped lifecycle and movements.
+
+        Return None when no request exists. Preserve the earliest terminal rule,
+        nullable timings, movement phases and modality-specific fields.
+        """
+        requests = [event for event in lifecycle if event.event_type == "service_requested"]
+        if not requests:
+            self._warn(
+                "Service {} ({}) has lifecycle events but no service_requested; not published.".format(
+                    service_id, modality
                 )
-                continue
-            if len(requests) != 1:
-                self._warn(
-                    "Service {} ({}) contains {} service_requested events; first is authoritative.".format(
-                        service_id, modality, len(requests)
-                    )
+            )
+            return None
+        if len(requests) != 1:
+            self._warn(
+                "Service {} ({}) contains {} service_requested events; first is authoritative.".format(
+                    service_id, modality, len(requests)
                 )
-
-            request = requests[0]
-            request_details = self._details(request)
-            user_id = self._bare_jid(request_details.get("user_id"))
-
-            for event in lifecycle:
-                event_user = self._bare_jid(self._details(event).get("user_id"))
-                if event_user is not None and user_id is not None and event_user != user_id:
-                    self._warn(
-                        "Service {} ({}) contains conflicting user_id values.".format(
-                            service_id, modality
-                        )
-                    )
-                    break
-
-            assigned_events = [event for event in lifecycle if event.event_type == "service_assigned"]
-            started_events = [event for event in lifecycle if event.event_type == "service_started"]
-            completed_events = [event for event in lifecycle if event.event_type == "service_completed"]
-            failed_events = [event for event in lifecycle if event.event_type == "service_failed"]
-
-            if len(started_events) > 1:
-                self._warn(
-                    "Service {} ({}) contains duplicate service_started events.".format(
-                        service_id, modality
-                    )
-                )
-            if len(completed_events) > 1 or len(failed_events) > 1:
-                self._warn(
-                    "Service {} ({}) contains duplicate terminal events.".format(
-                        service_id, modality
-                    )
-                )
-            if completed_events and failed_events:
-                self._warn(
-                    "Service {} ({}) contains both completed and failed terminals; earliest wins.".format(
-                        service_id, modality
-                    )
-                )
-
-            terminal_candidates = completed_events + failed_events
-            terminal = terminal_candidates[0] if terminal_candidates else None
-            if terminal_candidates:
-                terminal = min(
-                    terminal_candidates,
-                    key=lambda event: self._timestamp_seconds(
-                        event.timestamp, "terminal {}".format(service_id)
-                    )
-                    if self._timestamp_seconds(event.timestamp, "terminal {}".format(service_id)) is not None
-                    else math.inf,
-                )
-
-            status = "unfinished"
-            if terminal is not None:
-                status = "completed" if terminal.event_type == "service_completed" else "failed"
-
-            requested_at = self._timestamp_seconds(request.timestamp, "request {}".format(service_id))
-            assigned_at = self._first_timestamp(assigned_events, "assignment {}".format(service_id))
-            started_at = self._first_timestamp(started_events, "start {}".format(service_id))
-            ended_at = (
-                self._timestamp_seconds(terminal.timestamp, "terminal {}".format(service_id))
-                if terminal is not None
-                else None
             )
 
-            if assigned_at is not None and requested_at is not None and assigned_at < requested_at:
-                self._warn("Service {} assignment precedes request.".format(service_id))
-            if started_at is not None and requested_at is not None and started_at < requested_at:
-                self._warn("Service {} start precedes request.".format(service_id))
-            if status == "completed" and ended_at is not None and started_at is not None and ended_at < started_at:
-                self._warn("Completed service {} terminates before start.".format(service_id))
+        request = requests[0]
+        request_details = self._details(request)
+        user_id = self._bare_jid(request_details.get("user_id"))
 
-            service_movements = movement_events.get(service_id, [])
-            distances = self._distance_totals(service_movements)
-
-            transport_ids = set()
-            for event in lifecycle + service_movements:
-                transport_id = self._bare_jid(self._details(event).get("transport_id"))
-                if transport_id is not None:
-                    transport_ids.add(transport_id)
-
-            if modality != "public_transport" and len(transport_ids) > 1:
+        for event in lifecycle:
+            event_user = self._bare_jid(self._details(event).get("user_id"))
+            if event_user is not None and user_id is not None and event_user != user_id:
                 self._warn(
-                    "Service {} ({}) references multiple transports: {}.".format(
-                        service_id, modality, sorted(transport_ids)
+                    "Service {} ({}) contains conflicting user_id values.".format(
+                        service_id, modality
+                    )
+                )
+                break
+
+        assigned_events = [event for event in lifecycle if event.event_type == "service_assigned"]
+        started_events = [event for event in lifecycle if event.event_type == "service_started"]
+        completed_events = [event for event in lifecycle if event.event_type == "service_completed"]
+        failed_events = [event for event in lifecycle if event.event_type == "service_failed"]
+
+        if len(started_events) > 1:
+            self._warn(
+                "Service {} ({}) contains duplicate service_started events.".format(
+                    service_id, modality
+                )
+            )
+        if len(completed_events) > 1 or len(failed_events) > 1:
+            self._warn(
+                "Service {} ({}) contains duplicate terminal events.".format(
+                    service_id, modality
+                )
+            )
+        if completed_events and failed_events:
+            self._warn(
+                "Service {} ({}) contains both completed and failed terminals; earliest wins.".format(
+                    service_id, modality
+                )
+            )
+
+        terminal_candidates = completed_events + failed_events
+        terminal = terminal_candidates[0] if terminal_candidates else None
+        if terminal_candidates:
+            terminal = min(
+                terminal_candidates,
+                key=lambda event: self._timestamp_seconds(
+                    event.timestamp, "terminal {}".format(service_id)
+                )
+                if self._timestamp_seconds(event.timestamp, "terminal {}".format(service_id)) is not None
+                else math.inf,
+            )
+
+        status = "unfinished"
+        if terminal is not None:
+            status = "completed" if terminal.event_type == "service_completed" else "failed"
+
+        requested_at = self._timestamp_seconds(request.timestamp, "request {}".format(service_id))
+        assigned_at = self._first_timestamp(assigned_events, "assignment {}".format(service_id))
+        started_at = self._first_timestamp(started_events, "start {}".format(service_id))
+        ended_at = (
+            self._timestamp_seconds(terminal.timestamp, "terminal {}".format(service_id))
+            if terminal is not None
+            else None
+        )
+
+        if status == "completed" and not started_events:
+            self._warn("Completed service {} has no service_started event; timing is incomplete.".format(service_id))
+        if status == "completed" and not assigned_events:
+            self._warn("Completed service {} has no service_assigned event; assignment is incomplete.".format(service_id))
+
+        if assigned_at is not None and requested_at is not None and assigned_at < requested_at:
+            self._warn("Service {} assignment precedes request.".format(service_id))
+        if started_at is not None and requested_at is not None and started_at < requested_at:
+            self._warn("Service {} start precedes request.".format(service_id))
+        if status == "completed" and ended_at is not None and started_at is not None and ended_at < started_at:
+            self._warn("Completed service {} terminates before start.".format(service_id))
+
+        distances = self._distance_totals(service_movements)
+
+        transport_ids = set()
+        for event in lifecycle + service_movements:
+            transport_id = self._bare_jid(self._details(event).get("transport_id"))
+            if transport_id is not None:
+                transport_ids.add(transport_id)
+
+        if modality != "public_transport" and len(transport_ids) > 1:
+            self._warn(
+                "Service {} ({}) references multiple transports: {}.".format(
+                    service_id, modality, sorted(transport_ids)
+                )
+            )
+
+        terminal_details = self._details(terminal) if terminal is not None else {}
+        record: Dict[str, Any] = {
+            "service_id": service_id,
+            "user_id": user_id,
+            "status": status,
+            "transport_ids": sorted(transport_ids),
+            "requested_at": requested_at,
+            "assigned_at": assigned_at,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "waiting_time_s": self._safe_delta(
+                requested_at, started_at, "service {} waiting_time_s".format(service_id)
+            ),
+            "service_time_s": self._safe_delta(
+                started_at, ended_at, "service {} service_time_s".format(service_id)
+            ),
+            "total_time_s": self._safe_delta(
+                requested_at, ended_at, "service {} total_time_s".format(service_id)
+            ),
+            "failure_reason": terminal_details.get("failure_reason") if status == "failed" else None,
+            "origin": self._safe_json_value(
+                request_details.get("origin"), "service {} origin".format(service_id)
+            ),
+            "destination": self._safe_json_value(
+                request_details.get("destination"), "service {} destination".format(service_id)
+            ),
+            "total_recorded_distance_m": distances["total_distance_m"],
+            "approach_distance_m": distances["approach_distance_m"],
+            "service_distance_m": distances["service_distance_m"],
+            "auxiliary_distance_m": distances["auxiliary_distance_m"],
+        }
+
+        if modality == "sharing":
+            if any(
+                self._details(event).get("station_id") is not None
+                or self._details(event).get("failure_operation") is not None
+                for event in lifecycle
+            ):
+                self._warn(
+                    "Free-floating sharing service {} contains station-specific fields; omitted.".format(
+                        service_id
                     )
                 )
 
-            terminal_details = self._details(terminal) if terminal is not None else {}
-            record: Dict[str, Any] = {
-                "service_id": service_id,
-                "user_id": user_id,
-                "status": status,
-                "transport_ids": sorted(transport_ids),
-                "requested_at": requested_at,
-                "assigned_at": assigned_at,
-                "started_at": started_at,
-                "ended_at": ended_at,
-                "waiting_time_s": self._safe_delta(
-                    requested_at, started_at, "service {} waiting_time_s".format(service_id)
-                ),
-                "service_time_s": self._safe_delta(
-                    started_at, ended_at, "service {} service_time_s".format(service_id)
-                ),
-                "total_time_s": self._safe_delta(
-                    requested_at, ended_at, "service {} total_time_s".format(service_id)
-                ),
-                "failure_reason": terminal_details.get("failure_reason") if status == "failed" else None,
-                "origin": self._safe_json_value(
-                    request_details.get("origin"), "service {} origin".format(service_id)
-                ),
-                "destination": self._safe_json_value(
-                    request_details.get("destination"), "service {} destination".format(service_id)
-                ),
-                "total_recorded_distance_m": distances["total_distance_m"],
-                "approach_distance_m": distances["approach_distance_m"],
-                "service_distance_m": distances["service_distance_m"],
-                "auxiliary_distance_m": distances["auxiliary_distance_m"],
-            }
-
-            if modality == "sharing":
-                if any(
-                    self._details(event).get("station_id") is not None
-                    or self._details(event).get("failure_operation") is not None
-                    for event in lifecycle
-                ):
+        if modality == "public_transport":
+            record.update(
+                self._public_transport_user_fields(
+                    lifecycle=lifecycle,
+                    movements=service_movements,
+                    terminal_details=terminal_details,
+                )
+            )
+        elif modality == "station_sharing":
+            failure_operation = (
+                terminal_details.get("failure_operation") if status == "failed" else None
+            )
+            station_id = (
+                self._bare_jid(terminal_details.get("station_id")) if status == "failed" else None
+            )
+            if (
+                status == "failed"
+                and terminal_details.get("failure_reason") == "station_operation_failed"
+            ):
+                if failure_operation not in {"pick", "drop"}:
                     self._warn(
-                        "Free-floating sharing service {} contains station-specific fields; omitted.".format(
+                        "Station-sharing service {} has invalid/missing failure_operation {!r}.".format(
+                            service_id, failure_operation
+                        )
+                    )
+                if station_id is None:
+                    self._warn(
+                        "Station-sharing service {} has a station operation failure without station_id.".format(
                             service_id
                         )
                     )
+            record["failure_operation"] = failure_operation
+            record["station_id"] = station_id
 
-            if modality == "public_transport":
-                record.update(
-                    self._public_transport_user_fields(
-                        lifecycle=lifecycle,
-                        movements=service_movements,
-                        terminal_details=terminal_details,
-                    )
-                )
-            elif modality == "station_sharing":
-                failure_operation = (
-                    terminal_details.get("failure_operation") if status == "failed" else None
-                )
-                station_id = (
-                    self._bare_jid(terminal_details.get("station_id")) if status == "failed" else None
-                )
-                if (
-                    status == "failed"
-                    and terminal_details.get("failure_reason") == "station_operation_failed"
-                ):
-                    if failure_operation not in {"pick", "drop"}:
-                        self._warn(
-                            "Station-sharing service {} has invalid/missing failure_operation {!r}.".format(
-                                service_id, failure_operation
-                            )
-                        )
-                    if station_id is None:
-                        self._warn(
-                            "Station-sharing service {} has a station operation failure without station_id.".format(
-                                service_id
-                            )
-                        )
-                record["failure_operation"] = failure_operation
-                record["station_id"] = station_id
-
-            records.append(record)
-
-        return records
+        return record
 
     def _first_timestamp(self, events: List[Any], context: str) -> Optional[float]:
         """
@@ -1080,29 +1134,20 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         Returns:
             list[dict]: Transport records ordered by transport identifier.
         """
-        transport_ids = set()
+        events_by_emitter: Dict[str, List[Any]] = {}
+        events_by_transport: Dict[str, List[Any]] = {}
         for event in events:
-            details = self._details(event)
-            transport_id = self._bare_jid(details.get("transport_id"))
+            emitter = self._bare_jid(getattr(event, "name", None))
+            transport_id = self._bare_jid(self._details(event).get("transport_id"))
+            if emitter is not None:
+                events_by_emitter.setdefault(emitter, []).append(event)
             if transport_id is not None:
-                transport_ids.add(transport_id)
-            if event.event_type == "movement_completed":
-                emitter = self._bare_jid(getattr(event, "name", None))
-                if transport_id is not None and emitter is not None:
-                    transport_ids.add(transport_id)
+                events_by_transport.setdefault(transport_id, []).append(event)
 
         records = []
-        for transport_id in sorted(transport_ids):
-            emitted = [
-                event
-                for event in events
-                if self._bare_jid(getattr(event, "name", None)) == transport_id
-            ]
-            related = [
-                event
-                for event in events
-                if self._bare_jid(self._details(event).get("transport_id")) == transport_id
-            ]
+        for transport_id in sorted(events_by_transport):
+            emitted = events_by_emitter.get(transport_id, [])
+            related = events_by_transport[transport_id]
             transport_movements = [
                 event
                 for event in related
@@ -1193,7 +1238,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
             ``sum(onboard * distance) / sum(capacity * distance)``
 
             Only movements with valid positive capacity and valid non-negative
-            onboard values contribute to its denominator.
+            onboard values contribute to both numerator and denominator.
 
         ``boardings``
             Number of service assignments attributed to the vehicle.
@@ -1213,6 +1258,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         weighted_onboard = 0.0
         total_distance = 0.0
         weighted_capacity = 0.0
+        weighted_onboard_with_capacity = 0.0
 
         for event in movements:
             details = self._details(event)
@@ -1252,12 +1298,15 @@ class MobilityStatisticsClass(BaseStatisticsClass):
                 if onboard_number > capacity_number:
                     self._warn("Public transport movement has onboard > capacity.")
                 weighted_capacity += capacity_number * distance
+                weighted_onboard_with_capacity += onboard_number * distance
+            elif onboard_number is not None and math.isfinite(onboard_number) and onboard_number >= 0:
+                self._warn("Public transport movement has invalid capacity; occupancy rate ignores it.")
 
         average_occupancy = (
             float(weighted_onboard / total_distance) if total_distance > 0 else None
         )
         occupancy_rate = (
-            float(weighted_onboard / weighted_capacity) if weighted_capacity > 0 else None
+            float(weighted_onboard_with_capacity / weighted_capacity) if weighted_capacity > 0 else None
         )
 
         return {
