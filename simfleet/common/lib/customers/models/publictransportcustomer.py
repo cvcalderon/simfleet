@@ -1,9 +1,9 @@
 import json
+import math
 from uuid import uuid4
 
 from spade.behaviour import State
 from spade.message import Message
-from simfleet.metrics.servicemetrics import ServiceMetricsMixin
 from simfleet.communications.protocol import (
     REQUEST_PERFORMATIVE, CANCEL_PERFORMATIVE, INFORM_PERFORMATIVE,
     ACCEPT_PERFORMATIVE, REFUSE_PERFORMATIVE,
@@ -43,7 +43,9 @@ class PublicTransportCustomerAgent(PublicTransportMixin, PedestrianAgent):
 
 
 
-class PublicTransportCustomerStrategyBehaviour(ServiceMetricsMixin, State):
+class PublicTransportCustomerStrategyBehaviour(
+    State
+):
     """
     Base SPADE State shared by the PublicTransport customer FSM.
 
@@ -72,6 +74,40 @@ class PublicTransportCustomerStrategyBehaviour(ServiceMetricsMixin, State):
 
 
     METRICS_MODALITY = "public_transport"
+    _METRICS_SERVICE_CONTEXT_ATTR = "_metrics_service_context"
+    _METRICS_PENDING_MOVEMENT_ATTR = "_metrics_pending_movement"
+    _METRICS_MOVEMENT_PHASES = {"approach", "service", "auxiliary"}
+
+    def _metrics_modality(self):
+        """
+        Return the canonical PublicTransport metrics modality.
+
+        Returns:
+            str: ``"public_transport"``.
+
+        Raises:
+            ValueError: If a concrete metrics strategy does not define a modality.
+        """
+        modality = self.METRICS_MODALITY
+        if modality is None:
+            raise ValueError(
+                "A concrete metrics strategy must declare METRICS_MODALITY."
+            )
+        return modality
+
+    def get_service_context(self):
+        """
+        Return the active door-to-door PublicTransport service context.
+
+        Returns:
+            dict | None: Current canonical service context.
+        """
+        return getattr(
+            self.agent,
+            self._METRICS_SERVICE_CONTEXT_ATTR,
+            None,
+        )
+
     def create_service_context(
         self,
         service_id=None,
@@ -183,6 +219,135 @@ class PublicTransportCustomerStrategyBehaviour(ServiceMetricsMixin, State):
         return context
 
 
+    def clear_service_context(self):
+        """
+        Clear a terminal PublicTransport service when no customer movement remains.
+
+        An unfinished service or one still carrying pending movement is
+        deliberately retained.
+
+        Returns:
+            bool: True when no active service context remains.
+        """
+        context = self.get_service_context()
+        if context is None:
+            return True
+        if context.get("terminal_status") is None:
+            logger.warning(
+                "Agent[{}]: Refusing to clear unfinished metrics service [{}].".format(
+                    self.agent.name,
+                    context.get("service_id"),
+                )
+            )
+            return False
+        if context.get("pending_movement") is not None:
+            logger.warning(
+                "Agent[{}]: Refusing to clear metrics service [{}] with a "
+                "pending movement.".format(
+                    self.agent.name,
+                    context.get("service_id"),
+                )
+            )
+            return False
+        setattr(
+            self.agent,
+            self._METRICS_SERVICE_CONTEXT_ATTR,
+            None,
+        )
+        return True
+
+    def _service_event_details(self, context=None):
+        """
+        Build canonical identifiers for PublicTransport customer service events.
+
+        ``transport_id`` represents the vehicle currently correlated with the
+        service and may change between PublicTransport legs.
+
+        Returns:
+            dict | None: Modality, service, user, and current transport
+            identifiers.
+        """
+        context = context or self.get_service_context()
+        if context is None:
+            return None
+        return {
+            "modality": context["modality"],
+            "service_id": context["service_id"],
+            "user_id": context.get("user_id"),
+            "transport_id": context.get("transport_id"),
+        }
+
+    def add_service_identifiers(
+        self,
+        content=None,
+        context=None,
+        transport_id=None,
+    ):
+        """
+        Add canonical PublicTransport identifiers to a copied outgoing payload.
+
+        When ``transport_id`` is supplied, that vehicle becomes the current
+        candidate or active transport in the service context. A later boarding
+        refusal may clear that candidate without destroying the complete journey
+        service.
+
+        Args:
+            content (dict | None): Existing payload.
+            context (dict | None): Service context.
+            transport_id: Optional current PublicTransport vehicle JID.
+
+        Returns:
+            dict: Payload extended with canonical service identifiers.
+
+        Raises:
+            ValueError: If no service context is available.
+        """
+        context = context or self.get_service_context()
+        if context is None:
+            raise ValueError("Cannot propagate identifiers without a service context.")
+        result = dict(content or {})
+        if transport_id is not None:
+            context["transport_id"] = self.agent.bare_jid(transport_id)
+        result.update(self._service_event_details(context))
+        return result
+
+    def message_matches_service(self, content, context=None):
+        """
+        Validate that a message belongs to the active PublicTransport service.
+
+        Service ID, modality, and user ID must match the customer context.
+
+        When a current candidate or boarded transport is established, the incoming
+        ``transport_id`` must also identify that same vehicle.
+
+        Returns:
+            bool: True when the message belongs to the expected service and
+            transport context.
+        """
+        context = context or self.get_service_context()
+        if context is None or not isinstance(content, dict):
+            return False
+
+        for key in ("service_id", "modality", "user_id"):
+            if content.get(key) is None:
+                return False
+
+        if str(content["service_id"]) != context["service_id"]:
+            return False
+        if content["modality"] != context["modality"]:
+            return False
+        if self.agent.bare_jid(content["user_id"]) != context.get("user_id"):
+            return False
+
+        expected_transport = context.get("transport_id")
+        received_transport = content.get("transport_id")
+        if expected_transport is not None:
+            if received_transport is None:
+                return False
+            if self.agent.bare_jid(received_transport) != expected_transport:
+                return False
+        return True
+
     def mark_service_assigned(
         self,
         transport_id,
@@ -269,6 +434,240 @@ class PublicTransportCustomerStrategyBehaviour(ServiceMetricsMixin, State):
         return True
 
 
+
+    def start_service(self, transport_id=None, extra_details=None):
+        """
+        Mark the door-to-door PublicTransport service started and emit
+        ``service_started`` exactly once.
+
+        The current customer FSM calls this after an accepted boarding.
+
+        For journeys containing transfers, later accepted boardings call the same
+        helper again but no additional ``service_started`` event is emitted because
+        the service is already marked started.
+
+        Args:
+            transport_id: Vehicle associated with the accepted boarding.
+            extra_details (dict | None): Pattern, route, mode, stop, and leg
+                metadata.
+
+        Returns:
+            bool: True only when the service start was newly emitted.
+        """
+        context = self.get_service_context()
+        if context is None or context.get("terminal_status") is not None:
+            return False
+        if context.get("started"):
+            return False
+        if transport_id is not None:
+            context["transport_id"] = self.agent.bare_jid(transport_id)
+        if context.get("transport_id") is None:
+            return False
+
+        context["started"] = True
+        details = self._service_event_details(context)
+        details.update(extra_details or {})
+        self.agent.events_store.emit(
+            event_type="service_started",
+            details=details,
+        )
+        return True
+
+    def complete_service(self, extra_details=None):
+        """
+        Emit the successful terminal event for the complete PublicTransport
+        door-to-door journey.
+
+        Completion is allowed only after the service has started.
+
+        The current customer FSM emits this after every selected journey leg,
+        including any final walking leg, has been completed.
+
+        Args:
+            extra_details (dict | None): Optional final journey summary fields.
+
+        Returns:
+            bool: True when ``service_completed`` was newly emitted.
+        """
+        context = self.get_service_context()
+        if context is None or context.get("terminal_status") is not None:
+            return False
+        if not context.get("started"):
+            logger.warning(
+                "Agent[{}]: Refusing to complete service [{}] before it starts.".format(
+                    self.agent.name,
+                    context.get("service_id"),
+                )
+            )
+            return False
+
+        context["terminal_status"] = "completed"
+        details = self._service_event_details(context)
+        details.update(extra_details or {})
+        self.agent.events_store.emit(
+            event_type="service_completed",
+            details=details,
+        )
+        return True
+
+    def fail_service(self, failure_reason=None, extra_details=None):
+        """
+        Mark the complete PublicTransport journey failed and emit
+        ``service_failed``.
+
+        The canonical service remains singular even when the failure occurs after
+        one or more successful boardings or transfers.
+
+        Args:
+            failure_reason (str | None): Canonical terminal failure reason.
+            extra_details (dict | None): Additional diagnostic fields.
+
+        Returns:
+            bool: True when failure was newly emitted.
+        """
+        context = self.get_service_context()
+        if context is None or context.get("terminal_status") is not None:
+            return False
+
+        context["terminal_status"] = "failed"
+        details = self._service_event_details(context)
+        if failure_reason is not None:
+            details["failure_reason"] = failure_reason
+        details.update(extra_details or {})
+        self.agent.events_store.emit(
+            event_type="service_failed",
+            details=details,
+        )
+        return True
+
+    def set_pending_movement(
+        self,
+        phase,
+        distance_m,
+        extra_details=None,
+        require_service=True,
+    ):
+        """
+        Register one PublicTransport customer movement for deferred metric
+        emission.
+
+        Customer-side movement represents walking journey legs.
+
+        Before the first successful boarding, walking is recorded as
+        ``phase="approach"``.
+
+        Once ``service_started`` has been emitted, subsequent transfer and final
+        walking legs are recorded as ``phase="service"``.
+
+        Walking movements additionally use ``movement_mode="walking"`` and normally
+        set ``transport_id=None``.
+
+        Returns:
+            bool: True when the movement was registered.
+
+        Raises:
+            ValueError: If phase or distance violates the canonical movement
+                contract.
+        """
+        if phase not in self._METRICS_MOVEMENT_PHASES:
+            raise ValueError("Invalid metrics movement phase: {}".format(phase))
+        if (
+            isinstance(distance_m, bool)
+            or not isinstance(distance_m, (int, float))
+            or not math.isfinite(distance_m)
+            or distance_m < 0
+        ):
+            raise ValueError("distance_m must be a finite non-negative number.")
+
+        context = self.get_service_context()
+        if require_service and context is None:
+            return False
+        if getattr(self.agent, self._METRICS_PENDING_MOVEMENT_ATTR, None) is not None:
+            logger.warning(
+                "Agent[{}]: Refusing to overwrite a pending metrics movement.".format(
+                    self.agent.name
+                )
+            )
+            return False
+
+        details = {
+            "modality": self._metrics_modality(),
+            "transport_id": None,
+            "user_id": None,
+            "service_id": None,
+            "phase": phase,
+            "distance_m": float(distance_m),
+        }
+        if context is not None:
+            details.update(self._service_event_details(context))
+        else:
+            details["transport_id"] = self.agent.bare_jid(self.agent.jid)
+        details.update(extra_details or {})
+
+        pending = {"details": details}
+        setattr(
+            self.agent,
+            self._METRICS_PENDING_MOVEMENT_ATTR,
+            pending,
+        )
+        if context is not None:
+            context["pending_movement"] = pending
+        return True
+
+    def complete_pending_movement(self):
+        """
+        Emit the pending PublicTransport customer movement as
+        ``movement_completed``.
+
+        Returns:
+            bool: True when one pending movement existed and was emitted.
+        """
+        pending = getattr(
+            self.agent,
+            self._METRICS_PENDING_MOVEMENT_ATTR,
+            None,
+        )
+        if pending is None:
+            return False
+
+        self.agent.events_store.emit(
+            event_type="movement_completed",
+            details=dict(pending["details"]),
+        )
+        context = self.get_service_context()
+        if context is not None and context.get("pending_movement") is pending:
+            context["pending_movement"] = None
+        setattr(
+            self.agent,
+            self._METRICS_PENDING_MOVEMENT_ATTR,
+            None,
+        )
+        return True
+
+    def discard_pending_movement(self):
+        """
+        Discard an incomplete PublicTransport customer movement without emitting a
+        movement metric.
+
+        Returns:
+            bool: True when one pending movement existed.
+        """
+        pending = getattr(
+            self.agent,
+            self._METRICS_PENDING_MOVEMENT_ATTR,
+            None,
+        )
+        if pending is None:
+            return False
+        context = self.get_service_context()
+        if context is not None and context.get("pending_movement") is pending:
+            context["pending_movement"] = None
+        setattr(
+            self.agent,
+            self._METRICS_PENDING_MOVEMENT_ATTR,
+            None,
+        )
+        return True
 
     async def on_start(
         self
