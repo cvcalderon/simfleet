@@ -5,6 +5,7 @@ from simfleet.common.mixins.customer.sharing import SharingMixin
 from simfleet.communications.protocol import QUERY_PROTOCOL
 
 import json
+from uuid import uuid4
 
 from loguru import logger
 from spade.message import Message
@@ -35,171 +36,23 @@ from simfleet.utils.helpers import (
 )
 
 
-# ==================================================================
-# -------------------- Operational helpers -------------------------
-# ==================================================================
-
-async def _cancel_transport_booking(
-    behaviour,
-    transport_id
-):
-    """
-    Cancel the current Sharing booking attempt.
-
-    REQUEST_PROTOCOL / CANCEL_PERFORMATIVE propagates the same service
-    identifiers and any recorded failure reason to the selected vehicle.
-
-    Args:
-        behaviour: Concrete sharing state performing this operation.
-        transport_id: Sharing transport JID.
-
-    """
-    if transport_id is None:
-        return
-
-    msg = Message()
-
-    msg.to = str(transport_id)
-
-    msg.set_metadata(
-        "protocol",
-        REQUEST_PROTOCOL
-    )
-
-    msg.set_metadata(
-        "performative",
-        CANCEL_PERFORMATIVE
-    )
-
-    content = behaviour._service_message_content(
-        {
-            "customer_id": str(behaviour.agent.jid),
-            "terminal_status": "failed",
-        },
-        transport_id=transport_id,
-    )
-    context = behaviour.get_service_context()
-    if context is not None and context.get("failure_reason") is not None:
-        content["failure_reason"] = context.get("failure_reason")
-    msg.body = json.dumps(content)
-
-    logger.info(
-        "Customer [{}]: Cancelling booking "
-        "with sharing transport [{}].".format(
-            behaviour.agent.name,
-            transport_id
-        )
-    )
-
-    await behaviour.send(msg)
-
-
-async def _inform_transport_arrival(behaviour):
-    """
-    Inform the reserved Sharing vehicle that the customer reached it.
-
-    The message uses REQUEST_PROTOCOL / INFORM_PERFORMATIVE and carries
-    ``status=CUSTOMER_IN_TRANSPORT``.
-
-    This notification ends the pedestrian approach from the customer's
-    perspective and allows the Sharing transport to emit the public
-    ``service_started`` milestone.
-
-    The method itself does not emit ``service_started``.
-
-    Args:
-        behaviour: Concrete sharing state performing this operation.
-    """
-    transport_id = (
-        behaviour.agent.get_sharing_transport_id()
-    )
-
-    if transport_id is None:
-        logger.warning(
-            "Customer [{}]: Cannot inform arrival "
-            "without a current transport.".format(
-                behaviour.agent.name
-            )
-        )
-        return
-
-    msg = Message()
-
-    msg.to = str(transport_id)
-
-    msg.set_metadata(
-        "protocol",
-        REQUEST_PROTOCOL
-    )
-
-    msg.set_metadata(
-        "performative",
-        INFORM_PERFORMATIVE
-    )
-
-    msg.body = json.dumps(
-        behaviour._service_message_content(
-            {
-                "customer_id": str(behaviour.agent.jid),
-                "status": CUSTOMER_IN_TRANSPORT,
-            },
-            transport_id=transport_id,
-        )
-    )
-
-    logger.info(
-        "Customer [{}]: Arrived at sharing transport [{}].".format(
-            behaviour.agent.name,
-            transport_id
-        )
-    )
-
-    behaviour.agent.begin_travel(transport_id, behaviour.get_service_context()["service_id"])
-    await behaviour.send(msg)
-
-
-async def _fail_and_stop(behaviour, failure_reason):
-    """
-    Emit the terminal Sharing failure, clear transient customer state, and
-    stop the customer agent.
-
-    Any pending movement is discarded before ``service_failed`` is emitted.
-    The service context, pending booking, selected Sharing vehicle, and
-    candidate cache are then cleared.
-
-    Args:
-        behaviour: Concrete sharing state performing this operation.
-        failure_reason (str): Canonical failure reason.
-
-    """
-    behaviour.agent.end_travel()
-    behaviour.discard_pending_movement()
-    behaviour.fail_service(failure_reason)
-    behaviour.clear_service_context()
-    behaviour.agent.clear_sharing_pending_transport()
-    behaviour.agent.clear_sharing_transport()
-    behaviour.agent.clear_sharing_transport_candidates()
-    await behaviour.agent.fail_modal_strategy()
-
-
 class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
     """
     Discover and select a usable free-floating Sharing transport.
 
-    FleetManager discovery is treated as operational bootstrap. No canonical
-    user service is created while no Sharing FleetManager is available.
+    FleetManager discovery is treated as operational bootstrap. No service is
+    created while no Sharing FleetManager is available.
 
     Once at least one FleetManager can receive a candidate query, the customer
-    creates or reuses its canonical service context and emits
-    ``service_requested`` exactly once.
+    creates its service in ``self.agent.get("service")`` with a new
+    ``service_id`` and emits ``service_requested``. After a refused booking the
+    same service is reused.
 
-    Candidate responses from multiple FleetManagers are correlated through the
-    same ``service_id`` and merged by transport JID. Candidates are then
-    filtered by pedestrian reachability and the nearest remaining vehicle is
-    selected for booking.
+    Candidate responses from several FleetManagers are matched through the same
+    ``service_id`` and merged by transport JID. Candidates are then filtered by
+    pedestrian reachability and the nearest remaining vehicle is selected.
 
-    Candidate exhaustion after the service has started is terminal and emits
-    ``service_failed`` through the common failure path.
+    Running out of candidates emits ``service_failed`` and stops the customer.
 
     A selected vehicle is stored as the pending transport and execution
     advances to ``CUSTOMER_WAITING_FOR_APPROVAL``.
@@ -222,19 +75,19 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
         """
         Discover FleetManagers, gather Sharing candidates, and select one vehicle.
 
-        Absence of FleetManagers does not create a canonical service. The customer
-        retries discovery after an operational delay.
+        Absence of FleetManagers does not create a service. The customer retries
+        discovery after an operational delay.
 
-        Once candidate querying can begin, ``service_requested`` is emitted through
-        the persistent service context. Responses are accepted only when their
-        protocol, performative, request type, and service identifiers match the
-        open Sharing request.
+        When candidate querying begins and no service is open, the service is
+        created and ``service_requested`` is emitted. Responses are accepted only
+        when their protocol, performative, request type and ``service_id`` match the
+        open request.
 
-        Candidate vehicles are deduplicated by JID, filtered by
-        ``can_walk()``, and the nearest remaining candidate is selected.
+        Candidate vehicles are deduplicated by JID, filtered by ``can_walk()``, and
+        the nearest remaining candidate is selected.
 
-        When no usable candidate remains, the service fails terminally and the
-        customer agent stops.
+        When no usable candidate remains, the service fails and the customer agent
+        stops.
 
         A selected candidate receives the booking request and the FSM advances to
         ``CUSTOMER_WAITING_FOR_APPROVAL``.
@@ -258,18 +111,22 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
             return
 
         # Request candidates only when the local retry set is empty.  The
-        # service context survives refusals, so a retry never creates a second
+        # service survives refusals, so a retry never creates a second
         # service_id.
         if not self.agent.get_sharing_transport_candidates():
-            context = self.get_or_create_service_context(
-                user_id=self.agent.jid,
-                origin=self.agent.get_position(),
-                destination=self.agent.customer_dest,
-                emit_requested=True,
-            )
-            if context is None:
-                await _fail_and_stop(self, "service_context_error")
-                return
+            if self.agent.get("service") is None:
+                service = {
+                    "service_id": str(uuid4()),
+                    "modality": self.METRICS_MODALITY,
+                    "user_id": self.agent.bare_jid(self.agent.jid),
+                    "transport_id": None,
+                }
+                self.agent.set("service", service)
+                # Event: service_requested
+                self.agent.events_store.emit(
+                    event_type="service_requested",
+                    details=dict(service, origin=self.agent.get_position(), destination=self.agent.customer_dest),
+                )
 
             fleetmanagers = self.agent.get_fleetmanagers() or {}
             for fleetmanager_id in fleetmanagers.keys():
@@ -301,7 +158,7 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
                     continue
                 if content.get("request_type") != "sharing_candidates":
                     continue
-                if not self.message_matches_service(content):
+                if content.get("service_id") != self.agent.get("service")["service_id"]:
                     logger.warning(
                         "Agent[{}]: Ignoring stale sharing candidate response from [{}].".format(
                             self.agent.name,
@@ -330,7 +187,7 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
                         self.agent.name
                     )
                 )
-                await _fail_and_stop(self, "no_usable_candidate")
+                await self.fail_and_stop("no_usable_candidate")
                 return
 
         valid_candidates = []
@@ -348,18 +205,18 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
                     self.agent.name
                 )
             )
-            await _fail_and_stop(self, "no_usable_candidate")
+            await self.fail_and_stop("no_usable_candidate")
             return
 
         selected_transport = self.select_transport()
         if selected_transport is None:
-            await _fail_and_stop(self, "no_usable_candidate")
+            await self.fail_and_stop("no_usable_candidate")
             return
 
         transport_id = selected_transport.get("jid")
         if transport_id is None:
             self.agent.remove_sharing_transport_candidate(transport_id)
-            await _fail_and_stop(self, "no_usable_candidate")
+            await self.fail_and_stop("no_usable_candidate")
             return
 
         logger.info(
@@ -381,26 +238,18 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
         """
         Request available free-floating Sharing vehicles from one FleetManager.
 
-        The request carries the open service identifiers, customer ID, current
-        origin, and optionally ``max_walking_distance``.
+        The request carries the service identifiers, customer ID, current origin,
+        and optionally ``max_walking_distance``.
 
         Args:
             fleetmanager_id: FleetManager JID receiving the candidate query.
-
-        Raises:
-            ValueError: If no Sharing service context is open.
         """
-        context = self.get_service_context()
-        if context is None:
-            raise ValueError("Cannot request sharing candidates without an open service context.")
-
-        content = self._service_message_content(
-            {
-                "request_type": "sharing_candidates",
-                "customer_id": str(self.agent.jid),
-                "origin": self.agent.get_position(),
-            }
-        )
+        content = {
+            "request_type": "sharing_candidates",
+            "customer_id": str(self.agent.jid),
+            "origin": self.agent.get_position(),
+        }
+        content.update(self.agent.get("service"))
 
         if self.agent.max_walking_dist is not None:
             content["max_walking_distance"] = (
@@ -481,23 +330,13 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
             )
             return
 
-        context = self.get_service_context()
-        if context is None:
-            logger.warning(
-                "Customer [{}]: Cannot book a sharing transport without an open service.".format(
-                    self.agent.name
-                )
-            )
-            return
-
-        content = self._service_message_content(
-            {
-                "customer_id": str(self.agent.jid),
-                "origin": context.get("origin"),
-                "dest": self.agent.customer_dest,
-            },
-            transport_id=transport_id,
-        )
+        # The customer has not moved since its request: this is its request origin.
+        content = {
+            "customer_id": str(self.agent.jid),
+            "origin": self.agent.get_position(),
+            "dest": self.agent.customer_dest,
+        }
+        content.update(self.agent.get("service"), transport_id=self.agent.bare_jid(transport_id))
 
         msg = Message()
 
@@ -532,27 +371,24 @@ class SharingCustomerWaitingForApprovalState(
     """
     Resolve the selected Sharing vehicle's booking response.
 
-    Only responses from the currently pending transport are considered.
-    Protocol, performative, canonical service identifiers, payload transport
-    ID, and XMPP sender must all match the open request.
+    Only responses from the currently pending transport about the current
+    service are considered.
 
-    A matching REFUSE_PERFORMATIVE removes only that candidate. When other
-    candidates remain, the customer returns to ``CUSTOMER_WAITING`` and retries
-    another vehicle while preserving the same logical ``service_id``.
+    A REFUSE_PERFORMATIVE removes only that candidate. When other candidates
+    remain, the customer returns to ``CUSTOMER_WAITING`` and tries another
+    vehicle with the same ``service_id``.
 
-    A matching ACCEPT_PERFORMATIVE emits the unique public
-    ``service_assigned`` milestone, stores the accepted Sharing vehicle, and
-    begins pedestrian movement toward its reported position.
+    An ACCEPT_PERFORMATIVE stores the vehicle in ``service["transport_id"]``,
+    emits ``service_assigned``, stores the accepted Sharing vehicle and begins
+    pedestrian movement toward its reported position.
 
-    Successful walking setup advances to
-    ``CUSTOMER_MOVING_TO_TRANSPORT``.
+    Successful walking setup advances to ``CUSTOMER_MOVING_TO_TRANSPORT``.
 
-    If the customer is already at the vehicle, an explicit zero-distance
-    walking approach is emitted, the transport is immediately informed of
-    customer arrival, and execution advances directly to
-    ``CUSTOMER_IN_TRANSPORT``.
+    If the customer is already at the vehicle, a zero-distance walking approach
+    is emitted, the transport is immediately informed of the customer's
+    arrival, and execution advances directly to ``CUSTOMER_IN_TRANSPORT``.
 
-    Walking-route and unexpected setup failures terminate the Sharing service.
+    Walking-route and unexpected setup failures end the Sharing service.
     """
 
     METRICS_MODALITY = "sharing"
@@ -573,23 +409,23 @@ class SharingCustomerWaitingForApprovalState(
         Process acceptance or refusal of the current Sharing booking attempt.
 
         Timeouts, unrelated protocols, responses from another transport, malformed
-        JSON, unsupported performatives, and stale service identifiers leave the
+        JSON, unsupported performatives and answers about another service leave the
         current booking unresolved.
 
-        A valid refusal removes the pending vehicle. If other candidates remain,
-        the FSM returns to ``CUSTOMER_WAITING`` without clearing the service
-        context, allowing the next candidate to be tried with the same
-        ``service_id``.
+        A refusal removes the pending vehicle. If other candidates remain, the FSM
+        returns to ``CUSTOMER_WAITING`` keeping the service, so the next candidate
+        is tried with the same ``service_id``.
 
-        A valid acceptance emits ``service_assigned`` exactly once and stores the
-        selected transport. Pedestrian movement to that vehicle is registered as
-        canonical ``phase="approach"`` with ``movement_mode="walking"``.
+        An acceptance emits ``service_assigned`` and stores the selected transport.
+        The walking ``movement_completed`` (``phase="approach"``,
+        ``movement_mode="walking"``) is emitted on arrival at the vehicle.
 
-        AlreadyInDestination emits an explicit zero-distance approach and enters
+        AlreadyInDestination emits a zero-distance approach and enters
         ``CUSTOMER_IN_TRANSPORT`` directly after notifying the vehicle.
 
         Route or unexpected approach errors emit ``service_failed``, cancel the
-        accepted booking, clear transient Sharing state, and stop the customer.
+        accepted booking with the failure reason, clear transient Sharing state and
+        stop the customer.
         """
         pending_transport = self.agent.get_sharing_pending_transport()
         if pending_transport is None:
@@ -598,7 +434,7 @@ class SharingCustomerWaitingForApprovalState(
                     self.agent.name
                 )
             )
-            await _fail_and_stop(self, "missing_pending_candidate")
+            await self.fail_and_stop("missing_pending_candidate")
             return
 
         pending_transport_id = self.agent.get_sharing_pending_transport_id()
@@ -637,12 +473,7 @@ class SharingCustomerWaitingForApprovalState(
             self.set_next_state(CUSTOMER_WAITING_FOR_APPROVAL)
             return
 
-        if not (
-            self._request_identity_matches(content)
-            and self._message_sender_matches_transport(content, msg.sender)
-            and self.agent.bare_jid(content.get("transport_id"))
-            == self.agent.bare_jid(pending_transport_id)
-        ):
+        if content.get("service_id") != self.agent.get("service")["service_id"]:
             logger.warning(
                 "Agent[{}]: Ignoring stale or malformed sharing booking response from [{}].".format(
                     self.agent.name,
@@ -662,7 +493,7 @@ class SharingCustomerWaitingForApprovalState(
             self.agent.remove_sharing_transport_candidate(pending_transport_id)
             self.agent.clear_sharing_pending_transport()
             if not self.agent.get_sharing_transport_candidates():
-                await _fail_and_stop(self, "no_usable_candidate")
+                await self.fail_and_stop("no_usable_candidate")
                 return
             self.agent.status = CUSTOMER_WAITING
             self.set_next_state(CUSTOMER_WAITING)
@@ -670,9 +501,13 @@ class SharingCustomerWaitingForApprovalState(
 
         # ACCEPT: the validated booking is the unique assignment milestone for
         # this free-floating service.
-        if not self.assign_service(pending_transport_id):
-            await _fail_and_stop(self, "assignment_state_error")
-            return
+        service = self.agent.get("service")
+        service["transport_id"] = self.agent.bare_jid(pending_transport_id)
+        # Event: service_assigned
+        self.agent.events_store.emit(
+            event_type="service_assigned",
+            details=dict(service),
+        )
 
         logger.info(
             "Agent[{}]: Sharing transport [{}] accepted the booking.".format(
@@ -688,33 +523,29 @@ class SharingCustomerWaitingForApprovalState(
         self.agent.clear_sharing_pending_transport()
 
         try:
-            distance, _, _ = await self.go_to_transport()
-            if not self.set_pending_movement(
-                "approach",
-                distance,
-                extra_details={"movement_mode": "walking"},
-            ):
-                raise RuntimeError("Unable to register sharing approach movement.")
+            await self.go_to_transport()
 
         except AlreadyInDestination:
-            self.set_pending_movement(
-                "approach",
-                0,
-                extra_details={"movement_mode": "walking"},
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="approach", distance_m=0.0, movement_mode="walking"),
             )
-            self.complete_pending_movement()
             self.agent.clear_sharing_transport_candidates()
-            await _inform_transport_arrival(self)
+            await self.inform_transport_arrival()
             self.agent.status = CUSTOMER_IN_TRANSPORT
             self.set_next_state(CUSTOMER_IN_TRANSPORT)
             return
 
         except PathRequestException:
             reason = "approach_route_failed"
-            self.fail_service(reason)
-            await _cancel_transport_booking(self, pending_transport_id)
-            self.discard_pending_movement()
-            self.clear_service_context()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason=reason),
+            )
+            await self.cancel_transport_booking(pending_transport_id, reason)
+            self.agent.set("service", None)
             self.agent.clear_sharing_transport()
             self.agent.clear_sharing_transport_candidates()
             await self.agent.fail_modal_strategy()
@@ -728,10 +559,13 @@ class SharingCustomerWaitingForApprovalState(
                 )
             )
             reason = "approach_unexpected_error"
-            self.fail_service(reason)
-            await _cancel_transport_booking(self, pending_transport_id)
-            self.discard_pending_movement()
-            self.clear_service_context()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason=reason),
+            )
+            await self.cancel_transport_booking(pending_transport_id, reason)
+            self.agent.set("service", None)
             self.agent.clear_sharing_transport()
             self.agent.clear_sharing_transport_candidates()
             await self.agent.fail_modal_strategy()
@@ -747,7 +581,7 @@ class SharingCustomerWaitingForApprovalState(
         Start pedestrian movement toward the currently reserved Sharing vehicle.
 
         The target vehicle and its last known position come from the customer's
-        active Sharing transport context.
+        current Sharing transport.
 
         Returns:
             tuple: Result returned by the customer's ``move_to()`` operation.
@@ -782,28 +616,6 @@ class SharingCustomerWaitingForApprovalState(
             transport_position
         )
 
-    def _request_identity_matches(self, content):
-        """
-        Validate a booking response against the open Sharing request.
-
-        Service ID, modality, user ID, and transport ID must be present. Service,
-        modality, and user identity must match the current customer context.
-
-        Returns:
-            bool: True when the response is compatible with the open request.
-        """
-        context = self.get_service_context()
-        if context is None or not isinstance(content, dict):
-            return False
-        for key in ("service_id", "modality", "user_id", "transport_id"):
-            if content.get(key) is None:
-                return False
-        return (
-            str(content["service_id"]) == context.get("service_id")
-            and content["modality"] == context.get("modality")
-            and self.agent.bare_jid(content["user_id"]) == context.get("user_id")
-        )
-
 
 class SharingCustomerMovingToTransportState(
     SharingCustomerStrategyBehaviour
@@ -814,15 +626,12 @@ class SharingCustomerMovingToTransportState(
     Physical walking is performed by the customer's movement infrastructure.
     This state remains active until the reserved vehicle position is reached.
 
-    Confirmed arrival emits the pending ``phase="approach"``
-    ``movement_completed`` event, including
-    ``movement_mode="walking"``, and informs the reserved transport with
-    ``CUSTOMER_IN_TRANSPORT``.
+    Arrival emits the walking ``movement_completed`` (``phase="approach"``,
+    ``movement_mode="walking"``) with the route distance and informs the
+    reserved transport with ``CUSTOMER_IN_TRANSPORT``.
 
-    Execution then advances to ``CUSTOMER_IN_TRANSPORT``.
-
-    Missing reserved-transport state or inconsistent canonical movement is
-    treated as terminal service failure.
+    Execution then advances to ``CUSTOMER_IN_TRANSPORT``. A missing reserved
+    transport ends the service.
     """
 
     METRICS_MODALITY = "sharing"
@@ -842,22 +651,17 @@ class SharingCustomerMovingToTransportState(
         """
         Monitor pedestrian movement until the customer reaches the booked vehicle.
 
-        Missing Sharing transport assignment terminates the service.
+        Missing Sharing transport assignment ends the service.
 
         While walking remains incomplete, execution stays in
         ``CUSTOMER_MOVING_TO_TRANSPORT`` after a one-second asynchronous wait.
 
-        Physical arrival requires an existing pending approach movement.
-        Successful completion emits ``movement_completed``, informs the vehicle of
-        customer arrival, and enters ``CUSTOMER_IN_TRANSPORT``.
-
-        Arrival without canonical pending movement fails the service with
-        ``approach_movement_missing``, cancels the booking, clears Sharing state,
-        and stops the customer.
+        Arrival emits the walking ``movement_completed``, informs the vehicle of the
+        customer's arrival and enters ``CUSTOMER_IN_TRANSPORT``.
         """
         transport_id = self.agent.get_sharing_transport_id()
         if transport_id is None:
-            await _fail_and_stop(self, "missing_assigned_transport")
+            await self.fail_and_stop("missing_assigned_transport")
             return
 
         if not self.agent.is_in_destination():
@@ -865,18 +669,16 @@ class SharingCustomerMovingToTransportState(
             await self.agent.sleep(1)
             return
 
-        if not self.complete_pending_movement():
-            logger.error(
-                "Agent[{}]: Sharing approach arrival has no pending movement.".format(
-                    self.agent.name
-                )
-            )
-            self.fail_service("approach_movement_missing")
-            await _cancel_transport_booking(self, transport_id)
-            self.clear_service_context()
-            self.agent.clear_sharing_transport()
-            await self.agent.fail_modal_strategy()
-            return
+        # Event: movement_completed
+        self.agent.events_store.emit(
+            event_type="movement_completed",
+            details=dict(
+                self.agent.get("service"),
+                phase="approach",
+                distance_m=float(self.agent.last_route_distance),
+                movement_mode="walking",
+            ),
+        )
 
         logger.info(
             "Agent[{}]: Customer reached sharing transport [{}].".format(
@@ -884,7 +686,7 @@ class SharingCustomerMovingToTransportState(
                 transport_id,
             )
         )
-        await _inform_transport_arrival(self)
+        await self.inform_transport_arrival()
         self.agent.status = CUSTOMER_IN_TRANSPORT
         self.set_next_state(CUSTOMER_IN_TRANSPORT)
         return
@@ -896,22 +698,17 @@ class SharingCustomerInTransportState(
     """
     Track the customer's active use of the reserved Sharing vehicle.
 
-    The state accepts service messages only from the assigned transport and
-    only when their canonical identifiers match the active Sharing service.
+    The state accepts service messages only from the assigned transport and only
+    about the current service.
 
-    ``CUSTOMER_IN_TRANSPORT`` mirrors the public ``service_started`` milestone
-    already owned by the transport without emitting a duplicate event.
+    ``CUSTOMER_IN_TRANSPORT`` needs nothing from the customer: the transport
+    emits ``service_started``.
 
-    ``CUSTOMER_IN_DEST`` closes the customer-owned service lifecycle. The
-    customer first ensures that local start state is established and then
-    emits the public ``service_completed`` event.
+    ``CUSTOMER_IN_DEST`` ends the service: the customer emits
+    ``service_completed``. This also covers zero-distance services, where the
+    transport notifies the destination directly.
 
-    Explicit start mirroring before completion also supports zero-distance
-    vehicle services where the transport may notify destination directly
-    without a preceding ``CUSTOMER_IN_TRANSPORT`` message.
-
-    Transport cancellation emits the public ``service_failed`` terminal and
-    stops the customer.
+    Transport cancellation emits ``service_failed`` and stops the customer.
     """
 
     METRICS_MODALITY = "sharing"
@@ -931,26 +728,19 @@ class SharingCustomerInTransportState(
         """
         Process active service messages from the reserved Sharing transport.
 
-        Timeouts, unrelated protocols, wrong senders, malformed payloads, stale
-        service identifiers, and unsupported performatives keep the customer in
+        Timeouts, unrelated protocols, wrong senders, malformed payloads, messages
+        about another service and unsupported performatives keep the customer in
         ``CUSTOMER_IN_TRANSPORT``.
 
-        A matching CANCEL_PERFORMATIVE emits ``service_failed`` using the
-        transport-provided failure reason when available and terminates the
-        customer.
+        A CANCEL_PERFORMATIVE emits ``service_failed`` with the transport's failure
+        reason when available and stops the customer.
 
-        INFORM with ``CUSTOMER_IN_TRANSPORT`` mirrors ``service_started`` locally.
-
-        INFORM with ``CUSTOMER_IN_DEST`` first guarantees local start state,
-        allowing zero-distance services to preserve lifecycle ordering, and then
-        emits customer-owned ``service_completed``.
-
-        Successful terminal processing clears the Sharing transport and service
-        context and advances to ``CUSTOMER_IN_DEST``.
+        INFORM with ``CUSTOMER_IN_DEST`` emits ``service_completed``, clears the
+        Sharing transport and the service, and advances to ``CUSTOMER_IN_DEST``.
         """
         transport_id = self.agent.get_sharing_transport_id()
         if transport_id is None:
-            await _fail_and_stop(self, "missing_assigned_transport")
+            await self.fail_and_stop("missing_assigned_transport")
             return
 
         msg = await self.receive(timeout=60)
@@ -977,10 +767,7 @@ class SharingCustomerInTransportState(
             self.set_next_state(CUSTOMER_IN_TRANSPORT)
             return
 
-        if not (
-            self.message_matches_service(content)
-            and self._message_sender_matches_transport(content, msg.sender)
-        ):
+        if content.get("service_id") != self.agent.get("service")["service_id"]:
             logger.warning(
                 "Agent[{}]: Ignoring stale sharing service message from [{}].".format(
                     self.agent.name,
@@ -994,8 +781,12 @@ class SharingCustomerInTransportState(
         if performative == CANCEL_PERFORMATIVE:
             self.agent.end_travel()
             reason = content.get("failure_reason") or "transport_cancelled_service"
-            self.fail_service(reason)
-            self.clear_service_context()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason=reason),
+            )
+            self.agent.set("service", None)
             self.agent.clear_sharing_transport()
             self.agent.clear_sharing_transport_candidates()
             await self.agent.fail_modal_strategy()
@@ -1007,18 +798,17 @@ class SharingCustomerInTransportState(
 
         status = content.get("status")
         if status == CUSTOMER_IN_TRANSPORT:
-            self.mark_service_started(transport_id)
+            # The transport emits service_started.
             self.set_next_state(CUSTOMER_IN_TRANSPORT)
             return
 
         if status == CUSTOMER_IN_DEST:
-            # The zero-distance service path may jump directly to destination,
-            # so mirror the transport's start before closing the user service.
-            self.mark_service_started(transport_id)
             await self.agent.finish_travel(content["location"])
-            if not self.complete_service():
-                await _fail_and_stop(self, "terminal_state_error")
-                return
+            # Event: service_completed
+            self.agent.events_store.emit(
+                event_type="service_completed",
+                details=dict(self.agent.get("service")),
+            )
             logger.info(
                 "Agent[{}]: Customer reached the destination using sharing transport [{}].".format(
                     self.agent.name,
@@ -1026,7 +816,7 @@ class SharingCustomerInTransportState(
                 )
             )
             self.agent.clear_sharing_transport()
-            self.clear_service_context()
+            self.agent.set("service", None)
             self.agent.status = CUSTOMER_IN_DEST
             self.set_next_state(CUSTOMER_IN_DEST)
             return
@@ -1041,11 +831,10 @@ class SharingCustomerInDestState(
     """
     Terminal successful state of the free-floating Sharing customer FSM.
 
-    The canonical ``service_completed`` event has already been emitted before
-    this state is entered.
+    ``service_completed`` has already been emitted before this state is entered.
 
     Entering the state defensively clears pending booking, active Sharing
-    transport, and candidate-selection state.
+    transport and candidate-selection state.
 
     The state has no outgoing FSM transitions. Returning from ``run()`` allows
     the complete Sharing strategy to terminate normally.
@@ -1055,7 +844,9 @@ class SharingCustomerInDestState(
 
 
     async def on_start(self):
-        """Set terminal status and clear the vehicle selection context."""
+        """
+        Set terminal status and clear the vehicle selection.
+        """
         await super().on_start()
         self.agent.status = CUSTOMER_IN_DEST
         self.agent.clear_sharing_pending_transport()
@@ -1097,10 +888,10 @@ class FSMSharingCustomerStrategyBehaviour(
 
     ``CUSTOMER_MOVING_TO_TRANSPORT``
         Monitor the pedestrian approach to the reserved vehicle and emit its
-        canonical walking movement.
+        walking movement.
 
     ``CUSTOMER_IN_TRANSPORT``
-        Mirror transport-owned service start and process service completion or
+        Wait for the transport's start and process service completion or
         failure.
 
     ``CUSTOMER_IN_DEST``

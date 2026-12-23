@@ -194,11 +194,10 @@ class PublicTransportCustomerJourneyFailedState(PublicTransportCustomerStrategyB
     This state is entered when journey collection produces no feasible
     candidate.
 
-    On entry, any pending customer movement is discarded and the complete
-    logical service emits ``service_failed`` with
-    ``failure_reason="no_feasible_journey"``.
+    On entry, any walk in progress is forgotten and the service emits
+    ``service_failed`` with ``failure_reason="no_feasible_journey"``.
 
-    The current position and leg index are retained in the failure event for
+    The current position and leg index are included in the failure event for
     diagnostics.
 
     ``run()`` clears transient vehicle, Pattern, and pedestrian state and does
@@ -207,7 +206,9 @@ class PublicTransportCustomerJourneyFailedState(PublicTransportCustomerStrategyB
     """
 
     async def on_start(self):
-        """Record terminal journey failure and its diagnostic context."""
+        """
+        Emit the journey failure and clear the service.
+        """
         await super().on_start()
         self.agent.status = CUSTOMER_JOURNEY_FAILED
         logger.warning(
@@ -217,8 +218,21 @@ class PublicTransportCustomerJourneyFailedState(PublicTransportCustomerStrategyB
                 self.agent.get_position(),
             )
         )
-        self.discard_pending_movement()
-        self.fail_service('no_feasible_journey', extra_details={'position': self.agent.get_position(), 'leg_index': self.agent.get_public_transport_leg_index()})
+        self.agent.set("walking_distance", None)
+
+        if self.agent.get("service") is not None:
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(
+                    self.agent.get("service"),
+                    failure_reason='no_feasible_journey',
+                    position=self.agent.get_position(),
+                    leg_index=self.agent.get_public_transport_leg_index(),
+                ),
+            )
+            self.agent.set("service", None)
+            self.agent.set("service_started", None)
 
     async def run(self):
         """
@@ -284,17 +298,16 @@ class PublicTransportCustomerMovingToDestState(PublicTransportCustomerStrategyBe
             await self.agent.sleep(5)
             self.set_next_state(CUSTOMER_MOVING_TO_DEST)
             return
-        context = self.get_service_context()
-        if context is None:
+        if self.agent.get("service") is None:
             logger.error(
-                'Public transport customer {} has no metrics service context while executing '
+                'Public transport customer {} has no service while executing '
                 'a walking leg.'.format(
                     self.agent.name,
                 )
             )
             self.set_next_state(CUSTOMER_WAITING_TO_MOVE)
             return
-        phase = 'service' if context.get('started') else 'approach'
+        phase = 'service' if self.agent.get("service_started") else 'approach'
         movement_details = {
             'transport_id': None,
             'leg_index': self.agent.get_public_transport_leg_index(),
@@ -554,22 +567,19 @@ class PublicTransportCustomerWaitingForApprovalState(PublicTransportCustomerStra
     The state waits only for ACCEPT_PERFORMATIVE or REFUSE_PERFORMATIVE from the
     currently selected candidate vehicle.
 
-    Boarding responses must match the active canonical service, vehicle,
+    Boarding responses must carry the current ``service_id`` and match the
     directional Pattern, origin stop, and destination stop.
 
-    ACCEPT mirrors the vehicle-owned ``service_assigned`` milestone locally and
-    calls ``start_service()``.
-
-    The first successful boarding emits the unique customer-owned
-    ``service_started`` event. Later transfers reuse the same ``service_id``;
-    ``start_service()`` then remains idempotent and emits no second start.
+    The first accepted boarding emits ``service_started``. Later transfers reuse
+    the same ``service_id`` and emit no second start; each vehicle emits its own
+    ``service_assigned``.
 
     After acceptance, the customer clears stop-queue execution state and enters
     ``CUSTOMER_IN_TRANSPORT``.
 
-    REFUSE clears only the provisional vehicle and returns to
-    ``CUSTOMER_WAITING``. The customer remains in the same stop queue and may
-    board a later compatible vehicle without creating a new service.
+    REFUSE clears only the candidate vehicle and returns to ``CUSTOMER_WAITING``.
+    The customer remains in the same stop queue and may board a later
+    compatible vehicle without creating a new service.
     """
 
     async def on_start(self):
@@ -578,7 +588,9 @@ class PublicTransportCustomerWaitingForApprovalState(PublicTransportCustomerStra
         self.agent.status = CUSTOMER_WAITING_FOR_APPROVAL
 
     async def run(self):
-        """Process one correlated boarding acceptance or refusal. Confirm the local context or return to the queue without losing the service history."""
+        """
+        Process one boarding acceptance or refusal for the current service.
+        """
         leg = self.agent.get_public_transport_current_leg()
         if leg is None:
             self.agent.clear_public_transport_vehicle()
@@ -601,7 +613,7 @@ class PublicTransportCustomerWaitingForApprovalState(PublicTransportCustomerStra
                 )
             )
             self.agent.clear_public_transport_vehicle()
-            self.clear_candidate_transport()
+            self.agent.get("service")["transport_id"] = None
             self.set_next_state(CUSTOMER_WAITING)
             return
         pattern_id = details['pattern_id']
@@ -638,7 +650,7 @@ class PublicTransportCustomerWaitingForApprovalState(PublicTransportCustomerStra
                         pattern_id,
                     )
                 )
-                self.clear_candidate_transport(expected_vehicle)
+                self.agent.get("service")["transport_id"] = None
                 self.agent.clear_public_transport_vehicle()
                 self.set_next_state(CUSTOMER_WAITING)
                 return
@@ -749,15 +761,13 @@ class PublicTransportCustomerInDestState(PublicTransportCustomerStrategyBehaviou
     This state is reached only after the central dispatcher determines that all
     selected journey legs have been consumed.
 
-    On entry, any residual customer pending movement is completed
-    defensively.
+    If the customer boarded at least one vehicle, it emits ``service_completed``
+    with final journey summary metadata including transfers, walking distance,
+    PublicTransport stops, and total leg count, and the service is cleared.
+    A journey without any boarding is reported as a failed modal step.
 
-    The customer then emits the unique public ``service_completed`` event with
-    final journey summary metadata including transfers, walking distance,
-    PublicTransport stops, and total leg count.
-
-    Vehicle execution state, waiting Pattern, pedestrian destination, and the
-    terminal service context are cleared in ``run()``.
+    Vehicle execution state, waiting Pattern and pedestrian destination are
+    cleared in ``run()``.
 
     No next state is selected, allowing the PublicTransport FSM to terminate
     naturally with its explicitly reported outcome.
@@ -768,9 +778,23 @@ class PublicTransportCustomerInDestState(PublicTransportCustomerStrategyBehaviou
         await super().on_start()
         self.agent.status = CUSTOMER_IN_DEST
         journey = self.agent.get_public_transport_journey() or {}
-        self.complete_pending_movement()
-        completed = self.complete_service(extra_details={'final_position': self.agent.get_position(), 'transfers': journey.get('transfers', 0), 'walking_distance_m': journey.get('walking_distance', 0), 'public_transport_stops': journey.get('public_transport_stops', 0), 'legs': len(journey.get('legs', []))})
+        # A journey is completed only if the customer boarded a vehicle.
+        completed = bool(self.agent.get("service_started"))
         if completed:
+            # Event: service_completed
+            self.agent.events_store.emit(
+                event_type="service_completed",
+                details=dict(
+                    self.agent.get("service"),
+                    final_position=self.agent.get_position(),
+                    transfers=journey.get('transfers', 0),
+                    walking_distance_m=journey.get('walking_distance', 0),
+                    public_transport_stops=journey.get('public_transport_stops', 0),
+                    legs=len(journey.get('legs', [])),
+                ),
+            )
+            self.agent.set("service", None)
+            self.agent.set("service_started", None)
             logger.info(
                 'Public transport customer {} completed its journey at {}.'.format(
                     self.agent.name,
@@ -785,15 +809,11 @@ class PublicTransportCustomerInDestState(PublicTransportCustomerStrategyBehaviou
         """
         Clear residual PublicTransport execution state and terminate the successful
         FSM path.
-
-        The canonical service context is cleared only after terminal processing has
-        occurred.
         """
         self.agent.end_travel()
         self.agent.clear_public_transport_vehicle()
         self.agent.clear_public_transport_waiting_pattern()
         self.agent.pedestrian_dest = None
-        self.clear_service_context()
         return
 
 

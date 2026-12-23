@@ -18,6 +18,21 @@ from simfleet.utils.events import Log
 
 logger = logging.getLogger(__name__)
 
+# Events the metrics understand and the fields each one needs.
+# Strategies emit these names with self.agent.events_store.emit(...);
+# any other event is ignored by the metrics.
+EVENT_CONTRACT = {
+    "service_requested": ("modality", "service_id", "user_id", "origin", "destination"),
+    "service_assigned": ("modality", "service_id", "user_id", "transport_id"),
+    "service_started": ("modality", "service_id", "user_id", "transport_id"),
+    "service_completed": ("modality", "service_id", "user_id"),
+    "service_failed": ("modality", "service_id", "user_id"),
+    "movement_completed": ("modality", "phase", "distance_m"),
+    "charging_arrived": ("modality", "charging_id", "transport_id", "station_id"),
+    "charging_started": ("modality", "charging_id", "transport_id", "station_id"),
+    "charging_completed": ("modality", "charging_id", "transport_id", "station_id"),
+}
+
 
 class MobilityStatisticsClass(BaseStatisticsClass):
     """
@@ -52,32 +67,6 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         "delivery",
         "electric_taxi",
         "public_transport",
-    }
-
-    CANONICAL_EVENTS = {
-        "service_requested",
-        "service_assigned",
-        "service_started",
-        "service_completed",
-        "service_failed",
-        "movement_completed",
-        "charging_arrived",
-        "charging_started",
-        "charging_completed",
-    }
-
-    SERVICE_EVENTS = {
-        "service_requested",
-        "service_assigned",
-        "service_started",
-        "service_completed",
-        "service_failed",
-    }
-
-    CHARGING_EVENTS = {
-        "charging_arrived",
-        "charging_started",
-        "charging_completed",
     }
 
     MOVEMENT_PHASES = {"approach", "service", "auxiliary"}
@@ -321,25 +310,14 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         """
         Filter, minimally validate, and chronologically order canonical events.
 
-        Events whose ``event_type`` is not part of ``CANONICAL_EVENTS`` are
-        silently excluded.
+        Events whose ``event_type`` is not in ``EVENT_CONTRACT`` are silently
+        excluded. An event of the contract is kept only when:
 
-        Canonical events are retained only when their minimum schema requirements
-        are satisfied:
-
-        Service lifecycle events
-            Require a supported modality, ``service_id`` and ``user_id``.
-            ``service_requested`` additionally requires origin and destination.
-            ``service_assigned`` and ``service_started`` require
-            ``transport_id``.
-
-        Movement events
-            Require a valid movement phase and a finite non-negative
-            ``distance_m``.
-
-        Charging events
-            Are accepted only for ``electric_taxi`` and require
-            ``charging_id``, ``transport_id``, and ``station_id``.
+        - its ``modality`` is one of ``MODALITIES``;
+        - every field that ``EVENT_CONTRACT`` lists for it is present;
+        - for ``movement_completed``, ``phase`` is one of ``MOVEMENT_PHASES``
+          and ``distance_m`` is a finite non-negative number;
+        - for charging events, the modality is ``electric_taxi``.
 
         Accepted events are sorted chronologically and identified duplicate Public
         Transport assignments are removed. The method also reports when
@@ -356,7 +334,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
 
         for index, event in enumerate(raw_events):
             event_type = getattr(event, "event_type", None)
-            if event_type not in self.CANONICAL_EVENTS:
+            if event_type not in EVENT_CONTRACT:
                 continue
 
             details = self._details(event)
@@ -371,32 +349,14 @@ class MobilityStatisticsClass(BaseStatisticsClass):
                 )
                 continue
 
-            if event_type in self.SERVICE_EVENTS:
-                if details.get("service_id") is None or details.get("user_id") is None:
-                    self._warn(
-                        "{} event for modality {} lacks service_id/user_id; ignored.".format(
-                            event_type, modality
-                        )
+            missing = [field for field in EVENT_CONTRACT[event_type] if details.get(field) is None]
+            if missing:
+                self._warn(
+                    "{} for modality {} lacks {}; ignored.".format(
+                        event_type, modality, ", ".join(missing)
                     )
-                    continue
-                if event_type == "service_requested" and (
-                    details.get("origin") is None or details.get("destination") is None
-                ):
-                    self._warn(
-                        "service_requested for modality {} lacks origin/destination; ignored.".format(
-                            modality
-                        )
-                    )
-                    continue
-                if event_type in {"service_assigned", "service_started"} and (
-                    details.get("transport_id") is None
-                ):
-                    self._warn(
-                        "{} for modality {} lacks transport_id; ignored.".format(
-                            event_type, modality
-                        )
-                    )
-                    continue
+                )
+                continue
 
             if event_type == "movement_completed":
                 phase = details.get("phase")
@@ -415,20 +375,11 @@ class MobilityStatisticsClass(BaseStatisticsClass):
                     )
                     continue
 
-            if event_type in self.CHARGING_EVENTS:
-                if modality != "electric_taxi":
-                    self._warn(
-                        "Charging event {} has modality {}; ignored.".format(event_type, modality)
-                    )
-                    continue
-                required = ("charging_id", "transport_id", "station_id")
-                if any(details.get(field) is None for field in required):
-                    self._warn(
-                        "Charging event {} lacks charging_id/transport_id/station_id; ignored.".format(
-                            event_type
-                        )
-                    )
-                    continue
+            if event_type.startswith("charging_") and modality != "electric_taxi":
+                self._warn(
+                    "Charging event {} has modality {}; ignored.".format(event_type, modality)
+                )
+                continue
 
             canonical.append((index, event))
 
@@ -438,7 +389,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         service_modalities: Dict[str, str] = {}
         for event in ordered:
             details = self._details(event)
-            if event.event_type not in self.SERVICE_EVENTS:
+            if not event.event_type.startswith("service_"):
                 continue
             service_id = str(details.get("service_id"))
             modality = details.get("modality")
@@ -757,7 +708,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
             if service_id is None:
                 continue
             service_id = str(service_id)
-            if event.event_type in self.SERVICE_EVENTS:
+            if event.event_type.startswith("service_"):
                 service_events.setdefault(service_id, []).append(event)
             elif event.event_type == "movement_completed":
                 movement_events.setdefault(service_id, []).append(event)
@@ -1358,7 +1309,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         """
         grouped: Dict[str, List[Any]] = {}
         for event in events:
-            if event.event_type not in self.CHARGING_EVENTS:
+            if not event.event_type.startswith("charging_"):
                 continue
             charging_id = str(self._details(event)["charging_id"])
             grouped.setdefault(charging_id, []).append(event)

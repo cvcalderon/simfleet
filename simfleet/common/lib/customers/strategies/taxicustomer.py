@@ -1,5 +1,4 @@
 from simfleet.common.mixins.customer.multimodal import ModalResult
-import math
 from uuid import uuid4
 import json
 from loguru import logger
@@ -31,475 +30,37 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
     A customer strategy behavior that accepts the first proposal it receives from a transport agent.
     It defines how the customer agent interacts with transport agents and handles different communication protocols.
 
+    The customer creates the identifiers of its service on the first request
+    and keeps them in the agent (``self.agent.get("service")``:
+    ``service_id``, ``modality``, ``user_id`` and ``transport_id``). Its
+    messages carry them, and it emits ``service_requested`` and
+    ``service_completed``; the transport emits the other service events.
+
     Inherits from:
         TaxiCustomerStrategyBehaviour: A base class for customer behaviors in the electric taxi fleet system.
+
+    Attributes:
+        METRICS_MODALITY (str): Modality of the service, set by each family
+            (``taxi``, ``delivery`` or ``electric_taxi``).
 
     Methods:
         run(): The main coroutine responsible for the strategy's execution. It listens for messages
                and reacts based on the agent's current status and the message's performative.
     """
 
-
     METRICS_MODALITY = None
-    _METRICS_SERVICE_CONTEXT_ATTR = "_metrics_service_context"
-    _METRICS_PENDING_MOVEMENT_ATTR = "_metrics_pending_movement"
-    _METRICS_MOVEMENT_PHASES = {"approach", "service", "auxiliary"}
-
-    def _metrics_modality(self):
-        modality = self.METRICS_MODALITY
-        if modality is None:
-            raise ValueError(
-                "A concrete metrics strategy must declare METRICS_MODALITY."
-            )
-        return modality
-
-    def get_service_context(self):
-        return getattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-
-    def create_service_context(
-        self,
-        service_id=None,
-        user_id=None,
-        transport_id=None,
-        origin=None,
-        destination=None,
-        emit_requested=False,
-    ):
-        current = self.get_service_context()
-        if current is not None:
-            requested_id = str(service_id) if service_id is not None else None
-            if (
-                current.get("terminal_status") is None
-                and (
-                    requested_id is None
-                    or current.get("service_id") == requested_id
-                )
-            ):
-                return current
-            logger.warning(
-                "Agent[{}]: Refusing to replace metrics service context [{}] "
-                "with [{}] before it is cleared.".format(
-                    self.agent.name,
-                    current.get("service_id"),
-                    requested_id,
-                )
-            )
-            return None
-
-        if service_id is None:
-            if not emit_requested:
-                logger.warning(
-                    "Agent[{}]: A transport-side metrics context requires "
-                    "the customer-created service_id.".format(self.agent.name)
-                )
-                return None
-            service_id = str(uuid4())
-        else:
-            service_id = str(service_id)
-
-        if not emit_requested and user_id is None:
-            logger.warning(
-                "Agent[{}]: A transport-side metrics context requires user_id.".format(
-                    self.agent.name
-                )
-            )
-            return None
-
-        context = {
-            "service_id": service_id,
-            "modality": self._metrics_modality(),
-            "user_id": self.agent.bare_jid(
-                user_id if user_id is not None else self.agent.jid
-            ),
-            "transport_id": self.agent.bare_jid(transport_id),
-            "origin": origin,
-            "destination": destination,
-            "requested": True,
-            "request_emitted": False,
-            "assigned": False,
-            "started": False,
-            "terminal_status": None,
-            "pending_movement": None,
-        }
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            context,
-        )
-
-        if emit_requested:
-            details = self._service_event_details(context)
-            details["origin"] = origin
-            details["destination"] = destination
-            self.agent.events_store.emit(
-                event_type="service_requested",
-                details=details,
-            )
-            context["request_emitted"] = True
-
-        return context
-
-    def get_or_create_service_context(self, **kwargs):
-        context = self.get_service_context()
-        service_id = kwargs.get("service_id")
-        if context is not None:
-            if (
-                service_id is None
-                or context.get("service_id") == str(service_id)
-            ):
-                return context
-            logger.warning(
-                "Agent[{}]: Message/service context mismatch: [{}] != [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                    service_id,
-                )
-            )
-            return None
-        return self.create_service_context(**kwargs)
-
-    def clear_service_context(self):
-        context = self.get_service_context()
-        if context is None:
-            return True
-        if context.get("terminal_status") is None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear unfinished metrics service [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        if context.get("pending_movement") is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear metrics service [{}] with a "
-                "pending movement.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-        return True
-
-    def _service_event_details(self, context=None):
-        context = context or self.get_service_context()
-        if context is None:
-            return None
-        return {
-            "modality": context["modality"],
-            "service_id": context["service_id"],
-            "user_id": context.get("user_id"),
-            "transport_id": context.get("transport_id"),
-        }
-
-    def add_service_identifiers(
-        self,
-        content=None,
-        context=None,
-        transport_id=None,
-    ):
-        context = context or self.get_service_context()
-        if context is None:
-            raise ValueError("Cannot propagate identifiers without a service context.")
-        result = dict(content or {})
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        result.update(self._service_event_details(context))
-        return result
-
-    def message_matches_service(self, content, context=None):
-        context = context or self.get_service_context()
-        if context is None or not isinstance(content, dict):
-            return False
-
-        for key in ("service_id", "modality", "user_id"):
-            if content.get(key) is None:
-                return False
-
-        if str(content["service_id"]) != context["service_id"]:
-            return False
-        if content["modality"] != context["modality"]:
-            return False
-        if self.agent.bare_jid(content["user_id"]) != context.get("user_id"):
-            return False
-
-        expected_transport = context.get("transport_id")
-        received_transport = content.get("transport_id")
-        if expected_transport is not None:
-            if received_transport is None:
-                return False
-            if self.agent.bare_jid(received_transport) != expected_transport:
-                return False
-        return True
-
-    def mark_service_assigned(self, transport_id):
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return context.get("transport_id") == transport_id
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        return True
-
-    def mark_service_started(self, transport_id=None):
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if transport_id is not None:
-            transport_id = self.agent.bare_jid(transport_id)
-            if (
-                context.get("transport_id") is not None
-                and context.get("transport_id") != transport_id
-            ):
-                return False
-            context["transport_id"] = transport_id
-        if context.get("transport_id") is None:
-            return False
-        context["assigned"] = True
-        context["started"] = True
-        return True
-
-    def mark_service_failed(self, failure_reason=None):
-        """Mirror a terminal failure emitted by the assigned transport."""
-        context = self.get_service_context()
-        if context is None:
-            return False
-        if context.get("terminal_status") is not None:
-            return context.get("terminal_status") == "failed"
-        context["terminal_status"] = "failed"
-        if failure_reason is not None:
-            context["failure_reason"] = failure_reason
-        return True
-
-    def assign_service(self, transport_id, extra_details=None):
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return False
-
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_assigned",
-            details=details,
-        )
-        return True
-
-    def start_service(self, transport_id=None, extra_details=None):
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if context.get("started"):
-            return False
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        if context.get("transport_id") is None:
-            return False
-
-        context["started"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_started",
-            details=details,
-        )
-        return True
-
-    def complete_service(self, extra_details=None):
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if not context.get("started"):
-            logger.warning(
-                "Agent[{}]: Refusing to complete service [{}] before it starts.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-
-        context["terminal_status"] = "completed"
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_completed",
-            details=details,
-        )
-        return True
-
-    def fail_service(self, failure_reason=None, extra_details=None):
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-
-        context["terminal_status"] = "failed"
-        details = self._service_event_details(context)
-        if failure_reason is not None:
-            details["failure_reason"] = failure_reason
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_failed",
-            details=details,
-        )
-        return True
-
-    def set_pending_movement(
-        self,
-        phase,
-        distance_m,
-        extra_details=None,
-        require_service=True,
-    ):
-        if phase not in self._METRICS_MOVEMENT_PHASES:
-            raise ValueError("Invalid metrics movement phase: {}".format(phase))
-        if (
-            isinstance(distance_m, bool)
-            or not isinstance(distance_m, (int, float))
-            or not math.isfinite(distance_m)
-            or distance_m < 0
-        ):
-            raise ValueError("distance_m must be a finite non-negative number.")
-
-        context = self.get_service_context()
-        if require_service and context is None:
-            return False
-        if getattr(self.agent, self._METRICS_PENDING_MOVEMENT_ATTR, None) is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to overwrite a pending metrics movement.".format(
-                    self.agent.name
-                )
-            )
-            return False
-
-        details = {
-            "modality": self._metrics_modality(),
-            "transport_id": None,
-            "user_id": None,
-            "service_id": None,
-            "phase": phase,
-            "distance_m": float(distance_m),
-        }
-        if context is not None:
-            details.update(self._service_event_details(context))
-        else:
-            details["transport_id"] = self.agent.bare_jid(self.agent.jid)
-        details.update(extra_details or {})
-
-        pending = {"details": details}
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            pending,
-        )
-        if context is not None:
-            context["pending_movement"] = pending
-        return True
-
-    def complete_pending_movement(self):
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-
-        self.agent.events_store.emit(
-            event_type="movement_completed",
-            details=dict(pending["details"]),
-        )
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-    def discard_pending_movement(self):
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-    def reset_service_assignment(self):
-        """Reset a pre-start assignment while keeping the same logical request."""
-        context = self.get_service_context()
-        if (
-            context is None
-            or context.get("terminal_status") is not None
-            or context.get("started")
-        ):
-            return False
-        context["transport_id"] = None
-        context["assigned"] = False
-        return True
-
-    def _request_identity_matches(self, content):
-        """Match a proposal to the open request without binding a transport yet."""
-        context = self.get_service_context()
-        if context is None or not isinstance(content, dict):
-            return False
-        for key in ("service_id", "modality", "user_id", "transport_id"):
-            if content.get(key) is None:
-                return False
-        return (
-            str(content["service_id"]) == context.get("service_id")
-            and content["modality"] == context.get("modality")
-            and self.agent.bare_jid(content["user_id"]) == context.get("user_id")
-        )
-
-    def _message_sender_matches_transport(self, content, sender):
-        if not isinstance(content, dict) or content.get("transport_id") is None:
-            return False
-        return self.agent.bare_jid(content["transport_id"]) == self.agent.bare_jid(sender)
-
-    def _service_message_content(self, content=None, transport_id=None):
-        context = self.get_service_context()
-        if context is None:
-            raise ValueError("Cannot build a service message without an open context.")
-        result = dict(content or {})
-        details = self._service_event_details(context)
-        if transport_id is not None:
-            details["transport_id"] = self.agent.bare_jid(transport_id)
-        result.update(details)
-        return result
 
     async def send_service_request(self):
-        """Send/retry the current logical request with the schema-1.0 identifiers."""
+        """
+        Send the request of the current service to the fleet.
+
+        The first request of a service creates its identifiers and emits
+        ``service_requested``; the following ones only repeat the request.
+
+        Raises:
+            ValueError: If the strategy does not declare ``METRICS_MODALITY``
+                (use one of the concrete subclasses).
+        """
         if not self.agent.customer_dest:
             self.agent.customer_dest = new_random_position(
                 self.agent.boundingbox,
@@ -509,39 +70,44 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
 
         origin = self.agent.get("current_pos")
         destination = self.agent.customer_dest
-        context = self.get_or_create_service_context(
-            user_id=self.agent.jid,
-            origin=origin,
-            destination=destination,
-            emit_requested=True,
-        )
-        if context is None:
-            return False
 
-        content = self._service_message_content(
-            {
-                "customer_id": str(self.agent.jid),
-                "origin": origin,
-                "dest": destination,
+        if self.agent.get("service") is None:
+            if self.METRICS_MODALITY is None:
+                raise ValueError("A concrete metrics strategy must declare METRICS_MODALITY.")
+            service = {
+                "service_id": str(uuid4()),
+                "modality": self.METRICS_MODALITY,
+                "user_id": self.agent.bare_jid(self.agent.jid),
+                "transport_id": None,
             }
-        )
+            self.agent.set("service", service)
+
+            # Event: service_requested
+            self.agent.events_store.emit(
+                event_type="service_requested",
+                details=dict(service, origin=origin, destination=destination),
+            )
+
+        content = {
+            "customer_id": str(self.agent.jid),
+            "origin": origin,
+            "dest": destination,
+        }
+        content.update(self.agent.get("service"))
         await super().send_request(content=content)
-        return True
 
     async def accept_transport(self, transport_id):
-        """Accept a proposal and propagate the canonical service identifiers."""
+        """Accept a proposal and send the identifiers of the service."""
         reply = Message()
         reply.to = str(transport_id)
         reply.set_metadata("protocol", REQUEST_PROTOCOL)
         reply.set_metadata("performative", ACCEPT_PERFORMATIVE)
-        content = self._service_message_content(
-            {
-                "customer_id": str(self.agent.jid),
-                "origin": self.agent.get("current_pos"),
-                "dest": self.agent.customer_dest,
-            },
-            transport_id=transport_id,
-        )
+        content = {
+            "customer_id": str(self.agent.jid),
+            "origin": self.agent.get("current_pos"),
+            "dest": self.agent.customer_dest,
+        }
+        content.update(self.agent.get("service"), transport_id=self.agent.bare_jid(transport_id))
         reply.body = json.dumps(content)
         await self.send(reply)
         self.agent.set_taxi_transport_id(str(transport_id))
@@ -552,19 +118,17 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
         )
 
     async def refuse_transport(self, transport_id):
-        """Refuse one candidate without changing the selected transport context."""
+        """Refuse one candidate without changing the assigned transport."""
         reply = Message()
         reply.to = str(transport_id)
         reply.set_metadata("protocol", REQUEST_PROTOCOL)
         reply.set_metadata("performative", REFUSE_PERFORMATIVE)
-        content = self._service_message_content(
-            {
-                "customer_id": str(self.agent.jid),
-                "origin": self.agent.get("current_pos"),
-                "dest": self.agent.customer_dest,
-            },
-            transport_id=transport_id,
-        )
+        content = {
+            "customer_id": str(self.agent.jid),
+            "origin": self.agent.get("current_pos"),
+            "dest": self.agent.customer_dest,
+        }
+        content.update(self.agent.get("service"), transport_id=self.agent.bare_jid(transport_id))
         reply.body = json.dumps(content)
         await self.send(reply)
         logger.info(
@@ -574,14 +138,14 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
         )
 
     async def inform_transport(self, transport_id, status, data=None):
-        """Inform the assigned transport while preserving service correlation."""
+        """Inform the assigned transport, with the identifiers of the service."""
         reply = Message()
         reply.to = str(transport_id)
         reply.set_metadata("protocol", REQUEST_PROTOCOL)
         reply.set_metadata("performative", INFORM_PERFORMATIVE)
         payload = dict(data or {})
         payload["status"] = status
-        payload = self._service_message_content(payload, transport_id=transport_id)
+        payload.update(self.agent.get("service"), transport_id=self.agent.bare_jid(transport_id))
         reply.body = json.dumps(payload)
         await self.send(reply)
         if status != CUSTOMER_IN_DEST:
@@ -595,8 +159,13 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
         )
 
     async def run(self):
-        """Run the strict schema-1.0 Taxi-like customer negotiation."""
+        """
+        The core coroutine that implements the customer strategy.
 
+        While waiting, the customer repeats its request. It accepts the first
+        proposal, follows the status updates of the assigned transport and
+        ignores messages about another service or from another transport.
+        """
         if self.agent.status is None:
             self.agent.status = CUSTOMER_WAITING
             return
@@ -615,7 +184,6 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
 
         try:
             msg = await self.receive(timeout=5)
-
             if not msg:
                 return
 
@@ -630,86 +198,65 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                     )
                 )
                 return
-
             logger.debug(
                 "Agent[{}]: The agent informed of: {}".format(
                     self.agent.name, content
                 )
             )
 
-            if performative == PROPOSE_PERFORMATIVE:
-                if not (
-                    self._request_identity_matches(content)
-                    and self._message_sender_matches_transport(content, transport_id)
-                ):
-                    logger.warning(
-                        "Agent[{}]: Ignoring stale or malformed proposal from [{}].".format(
-                            self.agent.name, transport_id
-                        )
+            # Messages about another service are old messages.
+            service = self.agent.get("service")
+            if service is None or content.get("service_id") != service["service_id"]:
+                logger.warning(
+                    "Agent[{}]: Ignoring a message about another service from [{}].".format(
+                        self.agent.name, transport_id
                     )
-                    return
+                )
+                return
 
+            if performative == PROPOSE_PERFORMATIVE:
                 if self.agent.status == CUSTOMER_WAITING:
-                    if not self.mark_service_assigned(transport_id):
-                        return
                     logger.debug(
                         "Agent[{}]: The agent received proposal from transport [{}]".format(
                             self.agent.name, transport_id
                         )
                     )
+                    service["transport_id"] = self.agent.bare_jid(transport_id)
                     await self.accept_transport(transport_id)
                     self.agent.status = CUSTOMER_ASSIGNED
                 else:
                     await self.refuse_transport(transport_id)
                 return
 
-            if performative == CANCEL_PERFORMATIVE:
-                context = self.get_service_context()
-                if not (
-                    context is not None
-                    and context.get("assigned")
-                    and self.message_matches_service(content)
-                    and self._message_sender_matches_transport(content, transport_id)
-                ):
-                    logger.warning(
-                        "Agent[{}]: Ignoring stale cancellation from [{}].".format(
-                            self.agent.name, transport_id
-                        )
-                    )
-                    return
-                if self.agent.get_taxi_transport_id() == str(transport_id):
-                    logger.warning(
-                        "Agent[{}]: The agent received a CANCEL from Transport [{}].".format(
-                            self.agent.name, transport_id
-                        )
-                    )
-                    self.agent.end_travel()
-                    if content.get("terminal_status") == "failed":
-                        if self.mark_service_failed(content.get("failure_reason")):
-                            self.agent.clear_taxi_transport()
-                            self.clear_service_context()
-                            # A later cycle may start a new logical request with a new service_id.
-                            self.agent.status = CUSTOMER_WAITING
-                    elif self.reset_service_assignment():
-                        self.agent.clear_taxi_transport()
-                        self.agent.status = CUSTOMER_WAITING
-                return
-
-            if performative != INFORM_PERFORMATIVE:
-                return
-
-            context = self.get_service_context()
-            if not (
-                context is not None
-                and context.get("assigned")
-                and self.message_matches_service(content)
-                and self._message_sender_matches_transport(content, transport_id)
-            ):
+            # Only the assigned transport can cancel or update the service.
+            if self.agent.bare_jid(transport_id) != service["transport_id"]:
                 logger.warning(
-                    "Agent[{}]: Ignoring stale service update from [{}].".format(
+                    "Agent[{}]: Ignoring a message from [{}], which is not the assigned transport.".format(
                         self.agent.name, transport_id
                     )
                 )
+                return
+
+            if performative == CANCEL_PERFORMATIVE:
+                logger.warning(
+                    "Agent[{}]: The agent received a CANCEL from Transport [{}].".format(
+                        self.agent.name, transport_id
+                    )
+                )
+                self.agent.end_travel()
+                if content.get("terminal_status") == "failed":
+                    # The transport emitted service_failed: the next request opens a new service.
+                    self.agent.clear_taxi_transport()
+                    self.agent.set("service", None)
+                    self.agent.status = CUSTOMER_WAITING
+                elif self.agent.status != CUSTOMER_IN_TRANSPORT:
+                    # Before boarding, the same service waits for another transport.
+                    self.agent.clear_taxi_transport()
+                    service["transport_id"] = None
+                    self.agent.status = CUSTOMER_WAITING
+                return
+
+            if performative != INFORM_PERFORMATIVE:
                 return
 
             status = content.get("status")
@@ -720,37 +267,34 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                         self.agent.name
                     )
                 )
-                return
 
-            if status == TRANSPORT_IN_CUSTOMER_PLACE:
-                if not self.mark_service_started(transport_id):
-                    return
-                self.agent.begin_travel(transport_id, context["service_id"])
+            elif status == TRANSPORT_IN_CUSTOMER_PLACE and self.agent.status != CUSTOMER_IN_TRANSPORT:
+                self.agent.begin_travel(transport_id, service["service_id"])
                 self.agent.status = CUSTOMER_IN_TRANSPORT
                 logger.info(
                     "Agent[{}]: The agent in transport.".format(self.agent.name)
                 )
                 await self.inform_transport(transport_id, CUSTOMER_IN_TRANSPORT)
-                return
 
-            if status == CUSTOMER_IN_DEST:
+            elif status == CUSTOMER_IN_DEST:
                 await self.agent.finish_travel(content["location"])
                 self.agent.status = CUSTOMER_IN_DEST
-                if not self.complete_service():
-                    if self.agent.should_stop_completed_modal_strategy():
-                        self.kill(exit_code=ModalResult.FAILED)
-                    return
+
+                # Event: service_completed
+                self.agent.events_store.emit(
+                    event_type="service_completed",
+                    details=dict(service),
+                )
+
                 await self.inform_transport(transport_id, CUSTOMER_IN_DEST)
                 logger.info(
                     "Agent[{}]: The agent arrived to destination.".format(
                         self.agent.name
                     )
                 )
-                self.clear_service_context()
+                self.agent.set("service", None)
                 if self.agent.should_stop_completed_modal_strategy():
                     self.kill(exit_code=ModalResult.SUCCESS)
-
-                return
 
         except CancelledError:
             logger.debug("Cancelling async tasks...")

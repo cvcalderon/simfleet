@@ -1,5 +1,3 @@
-import math
-from uuid import uuid4
 import json
 import asyncio
 
@@ -39,934 +37,24 @@ class TaxiStrategyBehaviour(State):
     """
     Base SPADE State shared by the Taxi transport FSM.
 
-    The class provides the common contracts used by all Taxi states:
+    The class provides the common helpers used by all Taxi states:
 
-    - schema-1.0 service lifecycle correlation;
-    - canonical service and movement event emission;
-    - pending-offer validation before customer acceptance;
-    - active-service message correlation after acceptance;
     - transport/customer assignment helpers;
     - REQUEST_PROTOCOL Taxi messaging primitives;
     - optional Taxi return-point requests.
 
-    A customer creates the logical ``service_id``. The Taxi preserves that
-    identifier throughout negotiation, approach, customer service, failure,
-    and completion so events emitted by different agents can be reconstructed
-    as one service by MobilityStatisticsClass.
+    A customer creates the logical ``service_id``. The Taxi stores the
+    identifiers of the current service in the agent (``self.agent.get("service")``:
+    ``service_id``, ``modality``, ``user_id`` and ``transport_id``) and adds
+    them to its messages, so events emitted by different agents can be
+    reconstructed as one service by MobilityStatisticsClass. Each state emits
+    its events directly with ``self.agent.events_store.emit``.
 
     This class represents an FSM state helper, not the complete Taxi FSM.
     State registration, transitions, and generic FSM lifecycle events belong
     to FSMTaxiBehaviour and FSMSimfleetBehaviour.
     """
 
-
-    METRICS_MODALITY = "taxi"
-    _METRICS_SERVICE_CONTEXT_ATTR = "_metrics_service_context"
-    _METRICS_PENDING_MOVEMENT_ATTR = "_metrics_pending_movement"
-    _METRICS_MOVEMENT_PHASES = {"approach", "service", "auxiliary"}
-
-    def _metrics_modality(self):
-        """
-        Return the canonical modality associated with this strategy family.
-
-        Returns:
-            str: Canonical mobility modality.
-
-        Raises:
-            ValueError: If a concrete strategy does not define
-                ``METRICS_MODALITY``.
-        """
-        modality = self.METRICS_MODALITY
-        if modality is None:
-            raise ValueError(
-                "A concrete metrics strategy must declare METRICS_MODALITY."
-            )
-        return modality
-
-    def get_service_context(self):
-        """
-        Return the active canonical service context stored on the Taxi agent.
-
-        Returns:
-            dict | None: Current schema-1.0 service context.
-        """
-        return getattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-
-    def create_service_context(
-        self,
-        service_id=None,
-        user_id=None,
-        transport_id=None,
-        origin=None,
-        destination=None,
-        emit_requested=False,
-    ):
-        """
-        Create and store one canonical service lifecycle context.
-
-        A transport-side Taxi service normally reuses the ``service_id`` created
-        by the customer. Creating a new identifier locally is allowed only when
-        ``emit_requested`` is True.
-
-        An existing context is reused only when it still represents the same
-        unfinished service. A different or uncleared context is never silently
-        overwritten.
-
-        The stored context tracks:
-
-        - service, modality, user, and transport identifiers;
-        - origin and destination;
-        - requested, assigned, and started lifecycle flags;
-        - terminal status;
-        - one pending movement.
-
-        When ``emit_requested`` is True, a canonical ``service_requested`` event
-        is emitted with origin and destination.
-
-        Args:
-            service_id: Existing logical service identifier.
-            user_id: Customer/user JID.
-            transport_id: Optional Taxi JID.
-            origin: Service origin coordinates.
-            destination: Service destination coordinates.
-            emit_requested (bool): Whether this agent owns and emits the initial
-                ``service_requested`` event.
-
-        Returns:
-            dict | None: Created or reusable service context, or None when the
-            context cannot be established safely.
-        """
-        current = self.get_service_context()
-        if current is not None:
-            requested_id = str(service_id) if service_id is not None else None
-            if (
-                current.get("terminal_status") is None
-                and (
-                    requested_id is None
-                    or current.get("service_id") == requested_id
-                )
-            ):
-                return current
-            logger.warning(
-                "Agent[{}]: Refusing to replace metrics service context [{}] "
-                "with [{}] before it is cleared.".format(
-                    self.agent.name,
-                    current.get("service_id"),
-                    requested_id,
-                )
-            )
-            return None
-
-        if service_id is None:
-            if not emit_requested:
-                logger.warning(
-                    "Agent[{}]: A transport-side metrics context requires "
-                    "the customer-created service_id.".format(self.agent.name)
-                )
-                return None
-            service_id = str(uuid4())
-        else:
-            service_id = str(service_id)
-
-        if not emit_requested and user_id is None:
-            logger.warning(
-                "Agent[{}]: A transport-side metrics context requires user_id.".format(
-                    self.agent.name
-                )
-            )
-            return None
-
-        context = {
-            "service_id": service_id,
-            "modality": self._metrics_modality(),
-            "user_id": self.agent.bare_jid(
-                user_id if user_id is not None else self.agent.jid
-            ),
-            "transport_id": self.agent.bare_jid(transport_id),
-            "origin": origin,
-            "destination": destination,
-            "requested": True,
-            "request_emitted": False,
-            "assigned": False,
-            "started": False,
-            "terminal_status": None,
-            "pending_movement": None,
-        }
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            context,
-        )
-
-        if emit_requested:
-            details = self._service_event_details(context)
-            details["origin"] = origin
-            details["destination"] = destination
-            self.agent.events_store.emit(
-                event_type="service_requested",
-                details=details,
-            )
-            context["request_emitted"] = True
-
-        return context
-
-    def get_or_create_service_context(self, **kwargs):
-        """
-        Return the current matching service context or create a new one.
-
-        When an active context exists, an explicitly supplied ``service_id`` must
-        match it. Mismatched service identifiers are rejected rather than
-        replacing the active lifecycle.
-
-        Args:
-            **kwargs: Arguments forwarded to ``create_service_context()``.
-
-        Returns:
-            dict | None: Matching or newly created service context.
-        """
-        context = self.get_service_context()
-        service_id = kwargs.get("service_id")
-        if context is not None:
-            if (
-                service_id is None
-                or context.get("service_id") == str(service_id)
-            ):
-                return context
-            logger.warning(
-                "Agent[{}]: Message/service context mismatch: [{}] != [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                    service_id,
-                )
-            )
-            return None
-        return self.create_service_context(**kwargs)
-
-    def clear_service_context(self):
-        """
-        Clear a finished canonical service context when it is safe to do so.
-
-        An unfinished service is never silently discarded. A context containing
-        a pending movement is also retained until that movement is either
-        completed or explicitly discarded.
-
-        Returns:
-            bool: True when no context remains; False when cleanup is refused
-            because the service is unfinished or still owns pending movement.
-        """
-        context = self.get_service_context()
-        if context is None:
-            return True
-        if context.get("terminal_status") is None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear unfinished metrics service [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        if context.get("pending_movement") is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear metrics service [{}] with a "
-                "pending movement.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-        return True
-
-    def _service_event_details(self, context=None):
-        """
-        Build the canonical identifiers shared by service lifecycle events.
-
-        Args:
-            context (dict | None): Service context. The active context is used
-                when omitted.
-
-        Returns:
-            dict | None: Mapping containing modality, service_id, user_id, and
-            transport_id.
-        """
-        context = context or self.get_service_context()
-        if context is None:
-            return None
-        return {
-            "modality": context["modality"],
-            "service_id": context["service_id"],
-            "user_id": context.get("user_id"),
-            "transport_id": context.get("transport_id"),
-        }
-
-    def add_service_identifiers(
-        self,
-        content=None,
-        context=None,
-        transport_id=None,
-    ):
-        """
-        Add canonical service identifiers to an outgoing payload.
-
-        A new payload mapping is returned. When ``transport_id`` is explicitly
-        supplied, the active context is updated with its bare-JID representation
-        before identifiers are copied.
-
-        Args:
-            content (dict | None): Existing payload fields.
-            context (dict | None): Service context to use.
-            transport_id: Optional transport identifier to bind to the context.
-
-        Returns:
-            dict: Payload extended with canonical service identifiers.
-
-        Raises:
-            ValueError: If no service context is available.
-        """
-        context = context or self.get_service_context()
-        if context is None:
-            raise ValueError("Cannot propagate identifiers without a service context.")
-        result = dict(content or {})
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        result.update(self._service_event_details(context))
-        return result
-
-    def message_matches_service(self, content, context=None):
-        """
-        Validate that a message belongs to the expected canonical service.
-
-        The message must match service ID, modality, and user bare JID. When the
-        context already contains a transport identifier, the message must also
-        contain and match that transport.
-
-        Args:
-            content: Decoded message payload.
-            context (dict | None): Expected service context.
-
-        Returns:
-            bool: True when the message belongs to the expected service.
-        """
-        context = context or self.get_service_context()
-        if context is None or not isinstance(content, dict):
-            return False
-
-        for key in ("service_id", "modality", "user_id"):
-            if content.get(key) is None:
-                return False
-
-        if str(content["service_id"]) != context["service_id"]:
-            return False
-        if content["modality"] != context["modality"]:
-            return False
-        if self.agent.bare_jid(content["user_id"]) != context.get("user_id"):
-            return False
-
-        expected_transport = context.get("transport_id")
-        received_transport = content.get("transport_id")
-        if expected_transport is not None:
-            if received_transport is None:
-                return False
-            if self.agent.bare_jid(received_transport) != expected_transport:
-                return False
-        return True
-
-    def mark_service_assigned(self, transport_id):
-        """
-        Mirror assignment state in the local service context without emitting an
-        event.
-
-        The method is idempotent when the same transport is already assigned and
-        rejects attempts to rebind the service to another transport.
-
-        Args:
-            transport_id: Assigned transport JID.
-
-        Returns:
-            bool: True when the local assignment is valid.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return context.get("transport_id") == transport_id
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        return True
-
-    def mark_service_started(self, transport_id=None):
-        """
-        Mirror service-start state without emitting a canonical event.
-
-        An optional transport identifier must be compatible with any transport
-        already stored in the context. Starting a service requires a known
-        transport.
-
-        Args:
-            transport_id: Optional Taxi JID.
-
-        Returns:
-            bool: True when the local context can be marked started.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if transport_id is not None:
-            transport_id = self.agent.bare_jid(transport_id)
-            if (
-                context.get("transport_id") is not None
-                and context.get("transport_id") != transport_id
-            ):
-                return False
-            context["transport_id"] = transport_id
-        if context.get("transport_id") is None:
-            return False
-        context["assigned"] = True
-        context["started"] = True
-        return True
-
-    def mark_service_completed(self):
-        """
-        Mirror successful completion already emitted by the customer.
-
-        Taxi uses this method after receiving the customer's final
-        ``CUSTOMER_IN_DEST`` confirmation. It changes only local lifecycle state
-        and deliberately does not emit another ``service_completed`` event.
-
-        Returns:
-            bool: True when completion is valid or was already mirrored.
-        """
-        context = self.get_service_context()
-        if context is None:
-            return False
-        if context.get("terminal_status") is not None:
-            return context.get("terminal_status") == "completed"
-        if not context.get("started"):
-            return False
-        context["terminal_status"] = "completed"
-        return True
-
-    def assign_service(self, transport_id, extra_details=None):
-        """
-        Mark the service assigned and emit ``service_assigned`` exactly once.
-
-        Args:
-            transport_id: Taxi JID assigned to the service.
-            extra_details (dict | None): Additional canonical event fields.
-
-        Returns:
-            bool: True when assignment was newly recorded and emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return False
-
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_assigned",
-            details=details,
-        )
-        return True
-
-    def start_service(self, transport_id=None, extra_details=None):
-        """
-        Mark passenger service as started and emit ``service_started``.
-
-        The service cannot start after reaching a terminal state and requires a
-        known transport identifier.
-
-        Args:
-            transport_id: Optional Taxi JID.
-            extra_details (dict | None): Additional canonical event fields.
-
-        Returns:
-            bool: True when the service-start event was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if context.get("started"):
-            return False
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        if context.get("transport_id") is None:
-            return False
-
-        context["started"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_started",
-            details=details,
-        )
-        return True
-
-    def complete_service(self, extra_details=None):
-        """
-        Mark the active service completed and emit ``service_completed``.
-
-        Completion is accepted only after the service has started and only when no
-        terminal status was previously recorded.
-
-        Args:
-            extra_details (dict | None): Additional canonical event fields.
-
-        Returns:
-            bool: True when completion was newly recorded and emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if not context.get("started"):
-            logger.warning(
-                "Agent[{}]: Refusing to complete service [{}] before it starts.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-
-        context["terminal_status"] = "completed"
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_completed",
-            details=details,
-        )
-        return True
-
-    def fail_service(self, failure_reason=None, extra_details=None):
-        """
-        Mark the active service failed and emit ``service_failed``.
-
-        Failure may occur before or after ``service_started``. Only one terminal
-        state may be recorded for a service.
-
-        Args:
-            failure_reason (str | None): Optional machine-readable failure reason.
-            extra_details (dict | None): Additional canonical event fields.
-
-        Returns:
-            bool: True when failure was newly recorded and emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-
-        context["terminal_status"] = "failed"
-        details = self._service_event_details(context)
-        if failure_reason is not None:
-            details["failure_reason"] = failure_reason
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_failed",
-            details=details,
-        )
-        return True
-
-    def set_pending_movement(
-        self,
-        phase,
-        distance_m,
-        extra_details=None,
-        require_service=True,
-    ):
-        """
-        Register one planned movement for deferred canonical emission.
-
-        Movement distance is validated immediately but
-        ``movement_completed`` is not emitted until
-        ``complete_pending_movement()`` confirms physical completion.
-
-        Supported phases are ``approach``, ``service``, and ``auxiliary``.
-        At most one pending movement may exist on the transport.
-
-        By default a movement requires an active service context. Auxiliary Taxi
-        return movement may explicitly set ``require_service=False`` and is then
-        correlated only with the transport and modality.
-
-        Args:
-            phase (str): Canonical movement phase.
-            distance_m: Finite non-negative planned distance in metres.
-            extra_details (dict | None): Additional movement fields.
-            require_service (bool): Whether an active service context is required.
-
-        Returns:
-            bool: True when the movement was registered.
-
-        Raises:
-            ValueError: If phase or distance violates the canonical movement
-                contract.
-        """
-        if phase not in self._METRICS_MOVEMENT_PHASES:
-            raise ValueError("Invalid metrics movement phase: {}".format(phase))
-        if (
-            isinstance(distance_m, bool)
-            or not isinstance(distance_m, (int, float))
-            or not math.isfinite(distance_m)
-            or distance_m < 0
-        ):
-            raise ValueError("distance_m must be a finite non-negative number.")
-
-        context = self.get_service_context()
-        if require_service and context is None:
-            return False
-        if getattr(self.agent, self._METRICS_PENDING_MOVEMENT_ATTR, None) is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to overwrite a pending metrics movement.".format(
-                    self.agent.name
-                )
-            )
-            return False
-
-        details = {
-            "modality": self._metrics_modality(),
-            "transport_id": None,
-            "user_id": None,
-            "service_id": None,
-            "phase": phase,
-            "distance_m": float(distance_m),
-        }
-        if context is not None:
-            details.update(self._service_event_details(context))
-        else:
-            details["transport_id"] = self.agent.bare_jid(self.agent.jid)
-        details.update(extra_details or {})
-
-        pending = {"details": details}
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            pending,
-        )
-        if context is not None:
-            context["pending_movement"] = pending
-        return True
-
-    def complete_pending_movement(self):
-        """
-        Emit the current pending movement as ``movement_completed``.
-
-        After emission, both the transport-level pending movement and any
-        reference held by the active service context are cleared.
-
-        Returns:
-            bool: True when a pending movement existed and was emitted.
-        """
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-
-        self.agent.events_store.emit(
-            event_type="movement_completed",
-            details=dict(pending["details"]),
-        )
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-    def discard_pending_movement(self):
-        """
-        Clear a pending movement without emitting ``movement_completed``.
-
-        This is used when a planned movement fails or is cancelled before physical
-        completion.
-
-        Returns:
-            bool: True when a pending movement existed and was discarded.
-        """
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-
-    _METRICS_PENDING_OFFER_ATTR = "_metrics_pending_offer"
-    _METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR = "_metrics_active_message_context"
-
-    def _validate_metrics_service_request(self, content):
-        """
-        Validate a Taxi-like schema-1.0 request before offering service.
-
-        A valid request must provide:
-
-        - service_id;
-        - canonical modality;
-        - user_id;
-        - customer_id;
-        - origin;
-        - destination in ``dest``.
-
-        ``user_id`` and ``customer_id`` must represent the same bare JID, and the
-        request must not already contain a transport assignment.
-
-        Args:
-            content: Decoded request payload.
-
-        Returns:
-            bool: True when the request can enter Taxi proposal negotiation.
-        """
-        if not isinstance(content, dict):
-            return False
-        for key in (
-            "service_id",
-            "modality",
-            "user_id",
-            "customer_id",
-            "origin",
-            "dest",
-        ):
-            if content.get(key) is None:
-                return False
-        if content.get("modality") != self._metrics_modality():
-            return False
-        if self.agent.bare_jid(content.get("user_id")) != self.agent.bare_jid(
-            content.get("customer_id")
-        ):
-            return False
-        if content.get("transport_id") is not None:
-            return False
-        return True
-
-    def store_pending_offer(self, content):
-        """
-        Store one validated customer request while the Taxi proposal is pending.
-
-        The pending context preserves service correlation and binds this Taxi as
-        the proposed ``transport_id`` without yet creating the active service
-        lifecycle context.
-
-        Args:
-            content (dict): Validated customer request.
-
-        Returns:
-            dict | None: Stored pending-offer context, or None when validation
-            fails.
-        """
-        if not self._validate_metrics_service_request(content):
-            return None
-        pending = {
-            "service_id": str(content["service_id"]),
-            "modality": content["modality"],
-            "user_id": self.agent.bare_jid(content["user_id"]),
-            "customer_id": self.agent.bare_jid(content["customer_id"]),
-            "transport_id": self.agent.bare_jid(self.agent.jid),
-            "origin": content["origin"],
-            "destination": content["dest"],
-        }
-        setattr(self.agent, self._METRICS_PENDING_OFFER_ATTR, pending)
-        return pending
-
-    def get_pending_offer(self):
-        """
-        Return the Taxi proposal currently awaiting customer resolution.
-
-        Returns:
-            dict | None: Pending-offer context.
-        """
-        return getattr(self.agent, self._METRICS_PENDING_OFFER_ATTR, None)
-
-    def clear_pending_offer(self):
-        """
-        Clear the currently stored pending Taxi proposal.
-
-        Returns:
-            bool: True after the pending-offer context has been cleared.
-        """
-        setattr(self.agent, self._METRICS_PENDING_OFFER_ATTR, None)
-        return True
-
-    def pending_offer_message_details(self):
-        """
-        Build canonical identifiers propagated with a Taxi proposal.
-
-        Returns:
-            dict | None: Service, modality, user, and proposed transport
-            identifiers.
-        """
-        pending = self.get_pending_offer()
-        if pending is None:
-            return None
-        return {
-            "service_id": pending["service_id"],
-            "modality": pending["modality"],
-            "user_id": pending["user_id"],
-            "transport_id": pending["transport_id"],
-        }
-
-    def message_matches_pending_offer(self, content):
-        """
-        Validate a customer response against the currently pending Taxi proposal.
-
-        Service, modality, user, transport, and customer identifiers must all
-        match the stored pending context.
-
-        Args:
-            content: Decoded customer response.
-
-        Returns:
-            bool: True when the response resolves the current proposal.
-        """
-        pending = self.get_pending_offer()
-        if pending is None or not isinstance(content, dict):
-            return False
-        for key in ("service_id", "modality", "user_id", "transport_id", "customer_id"):
-            if content.get(key) is None:
-                return False
-        return (
-            str(content["service_id"]) == pending["service_id"]
-            and content["modality"] == pending["modality"]
-            and self.agent.bare_jid(content["user_id"]) == pending["user_id"]
-            and self.agent.bare_jid(content["transport_id"]) == pending["transport_id"]
-            and self.agent.bare_jid(content["customer_id"]) == pending["customer_id"]
-        )
-
-    def activate_pending_offer(self, content):
-        """
-        Promote a matching pending proposal into active message context.
-
-        The pending context is copied into the active context and then removed from
-        pending storage.
-
-        Args:
-            content: Customer response expected to match the pending proposal.
-
-        Returns:
-            dict | None: Newly active message context.
-        """
-        if not self.message_matches_pending_offer(content):
-            return None
-        pending = dict(self.get_pending_offer())
-        setattr(self.agent, self._METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR, pending)
-        self.clear_pending_offer()
-        return pending
-
-    def get_active_message_context(self):
-        """
-        Return canonical message-correlation context for the accepted service.
-
-        Returns:
-            dict | None: Active message context.
-        """
-        return getattr(
-            self.agent,
-            self._METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR,
-            None,
-        )
-
-    def active_service_message_details(self):
-        """
-        Build canonical identifiers for messages belonging to the active service.
-
-        Returns:
-            dict | None: Service, modality, user, and transport identifiers.
-        """
-        active = self.get_active_message_context()
-        if active is None:
-            return None
-        return {
-            "service_id": active["service_id"],
-            "modality": active["modality"],
-            "user_id": active["user_id"],
-            "transport_id": active["transport_id"],
-        }
-
-    def add_active_service_identifiers(self, content=None):
-        """
-        Add active service-correlation identifiers to an outgoing payload.
-
-        When no active message context exists, a copy of the supplied payload is
-        returned unchanged.
-
-        Args:
-            content (dict | None): Existing outgoing payload.
-
-        Returns:
-            dict: Copied payload with active identifiers when available.
-        """
-        details = self.active_service_message_details()
-        if details is None:
-            return dict(content or {})
-        result = dict(content or {})
-        result.update(details)
-        return result
-
-    def message_matches_active_service(self, content):
-        """
-        Validate that a message belongs to the currently accepted Taxi service.
-
-        The message must match service ID, modality, user bare JID, and transport
-        bare JID.
-
-        Args:
-            content: Decoded message payload.
-
-        Returns:
-            bool: True when the message belongs to the active service.
-        """
-        active = self.get_active_message_context()
-        if active is None or not isinstance(content, dict):
-            return False
-        for key in ("service_id", "modality", "user_id", "transport_id"):
-            if content.get(key) is None:
-                return False
-        return (
-            str(content["service_id"]) == active["service_id"]
-            and content["modality"] == active["modality"]
-            and self.agent.bare_jid(content["user_id"]) == active["user_id"]
-            and self.agent.bare_jid(content["transport_id"]) == active["transport_id"]
-        )
-
-    def clear_active_message_context(self):
-        """
-        Clear message-correlation state for the accepted Taxi service.
-
-        Returns:
-            bool: True after the active context has been cleared.
-        """
-        setattr(self.agent, self._METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR, None)
-        return True
 
     async def on_start(self):
         """
@@ -1035,9 +123,8 @@ class TaxiStrategyBehaviour(State):
         """
         Send a Taxi service proposal to a customer.
 
-        The message uses REQUEST_PROTOCOL / PROPOSE_PERFORMATIVE. Canonical
-        service identifiers are expected to be supplied by the caller, normally
-        through ``pending_offer_message_details()``.
+        The message uses REQUEST_PROTOCOL / PROPOSE_PERFORMATIVE. The caller
+        supplies the service identifiers in ``content``.
 
         Args:
             customer_id: Customer JID receiving the proposal.
@@ -1068,7 +155,9 @@ class TaxiStrategyBehaviour(State):
         """
         if content is None:
             content = {}
-        content = self.add_active_service_identifiers(content)
+        service = self.agent.get("service")
+        if service is not None:
+            content = dict(content, **service)
         logger.info(
             "Agent[{}]: The agent sent cancel proposal to [{}]".format(
                 self.agent.name, agent_id
@@ -1086,8 +175,8 @@ class TaxiStrategyBehaviour(State):
         """
         Inform the active customer of a Taxi service status change.
 
-        Active canonical identifiers are included together with ``status`` in a
-        REQUEST_PROTOCOL / INFORM_PERFORMATIVE message.
+        The identifiers of the current service are included together with
+        ``status`` in a REQUEST_PROTOCOL / INFORM_PERFORMATIVE message.
 
         Args:
             customer_id: Customer JID receiving the update.
@@ -1096,7 +185,9 @@ class TaxiStrategyBehaviour(State):
         """
         if data is None:
             data = {}
-        data = self.add_active_service_identifiers(data)
+        service = self.agent.get("service")
+        if service is not None:
+            data = dict(data, **service)
         msg = Message()
         msg.to = customer_id
         msg.set_metadata("protocol", REQUEST_PROTOCOL)
@@ -1111,7 +202,7 @@ class TaxiStrategyBehaviour(State):
         """
         Inform the active customer that the current Taxi service is cancelled.
 
-        Active canonical identifiers are propagated through
+        The identifiers of the current service are propagated through
         REQUEST_PROTOCOL / CANCEL_PERFORMATIVE.
 
         Args:
@@ -1125,7 +216,9 @@ class TaxiStrategyBehaviour(State):
         )
         if data is None:
             data = {}
-        data = self.add_active_service_identifiers(data)
+        service = self.agent.get("service")
+        if service is not None:
+            data = dict(data, **service)
         reply = Message()
         reply.to = customer_id
         reply.set_metadata("protocol", REQUEST_PROTOCOL)
@@ -1221,14 +314,11 @@ class TaxiWaitingState(TaxiStrategyBehaviour):
     The Taxi remains available for new service requests and waits for incoming
     REQUEST_PROTOCOL messages.
 
-    A REQUEST_PERFORMATIVE enters negotiation only when its payload satisfies
-    the canonical Taxi service-request contract. The validated request is
-    stored as a pending offer, a PROPOSE_PERFORMATIVE response is sent to the
-    customer, and the FSM advances to
-    ``TRANSPORT_WAITING_FOR_APPROVAL``.
+    A REQUEST_PERFORMATIVE stores the identifiers of the requested service in
+    the agent, a PROPOSE_PERFORMATIVE response is sent to the customer, and
+    the FSM advances to ``TRANSPORT_WAITING_FOR_APPROVAL``.
 
-    Invalid, unsupported, or absent messages keep the Taxi in
-    ``TRANSPORT_WAITING``.
+    Unsupported or absent messages keep the Taxi in ``TRANSPORT_WAITING``.
     """
     async def on_start(self):
         """
@@ -1241,12 +331,12 @@ class TaxiWaitingState(TaxiStrategyBehaviour):
         """
         Wait for and validate one new Taxi service request.
 
-        A valid REQUEST_PERFORMATIVE is stored as a pending proposal and receives a
-        Taxi PROPOSE_PERFORMATIVE containing canonical service identifiers.
+        A REQUEST_PERFORMATIVE stores the identifiers of the requested service
+        in the agent (``service``) and receives a Taxi PROPOSE_PERFORMATIVE
+        containing them.
 
-        The Taxi then waits for customer approval. Missing messages, invalid
-        schema-1.0 requests, and unsupported performatives remain in the waiting
-        state.
+        The Taxi then waits for customer approval. Missing messages and
+        unsupported performatives remain in the waiting state.
         """
         msg = await self.receive(timeout=60)
         if not msg:
@@ -1256,21 +346,20 @@ class TaxiWaitingState(TaxiStrategyBehaviour):
         content = json.loads(msg.body)
         performative = msg.get_metadata("performative")
         if performative == REQUEST_PERFORMATIVE:
-            if self.store_pending_offer(content) is None:
-                logger.warning(
-                    "Agent[{}]: Ignoring request without valid schema-1.0 identifiers.".format(
-                        self.agent.name
-                    )
-                )
+            if content.get("service_id") is None:
+                logger.warning("Agent[{}]: Ignoring request without service_id.".format(self.agent.name))
                 self.set_next_state(TRANSPORT_WAITING)
                 return
+            # Identifiers of the service, created by the customer.
+            service = {
+                "service_id": content["service_id"],
+                "modality": "taxi",
+                "user_id": self.agent.bare_jid(content["customer_id"]),
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+            }
+            self.agent.set("service", service)
 
-
-
-            await self.send_proposal(
-                content["customer_id"],
-                self.pending_offer_message_details(),
-            )
+            await self.send_proposal(content["customer_id"], dict(service))
             self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
             return
 
@@ -1283,16 +372,15 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
     """
     Resolve the customer response to a pending Taxi proposal.
 
-    A matching ACCEPT_PERFORMATIVE promotes the pending offer to active
-    message context, creates the transport-side canonical service context,
-    emits ``service_assigned``, binds the customer to the Taxi, and starts the
+    An ACCEPT_PERFORMATIVE for the proposed service emits
+    ``service_assigned``, binds the customer to the Taxi, and starts the
     approach movement toward the pickup origin.
 
-    A matching REFUSE_PERFORMATIVE clears the pending offer and returns the
-    Taxi to waiting without creating a service lifecycle.
+    A REFUSE_PERFORMATIVE forgets the proposed service and returns the Taxi
+    to waiting.
 
-    Stale or mismatched responses are ignored and keep the Taxi waiting for
-    resolution of the current proposal.
+    Responses about another service are old messages: they are ignored and
+    keep the Taxi waiting for the answer to the current proposal.
     """
     async def on_start(self):
         """
@@ -1305,15 +393,15 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
         """
         Process acceptance or refusal of the current Taxi proposal.
 
-        On valid acceptance the state:
+        On acceptance the state:
 
-        1. activates pending message correlation;
-        2. creates the Taxi service context from the customer-created service ID;
-        3. emits ``service_assigned``;
-        4. informs the customer that approach movement is starting;
-        5. binds the customer and marks the Taxi busy;
-        6. requests a route to the customer origin;
-        7. registers that route as pending ``phase="approach"`` movement.
+        1. emits ``service_assigned``;
+        2. informs the customer that approach movement is starting;
+        3. binds the customer and marks the Taxi busy;
+        4. requests a route to the customer origin.
+
+        The approach ``movement_completed`` is emitted on arrival, in
+        ``TaxiMovingToCustomerState``.
 
         Successful route planning advances to
         ``TRANSPORT_MOVING_TO_CUSTOMER``.
@@ -1326,8 +414,7 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
         cancels the customer interaction, clears service state, restores
         availability, and returns to ``TRANSPORT_WAITING``.
 
-        A valid customer refusal clears only the pending offer and returns to
-        waiting.
+        A customer refusal forgets the proposed service and returns to waiting.
         """
         msg = await self.receive(timeout=60)
         if not msg:
@@ -1335,36 +422,28 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
             return
         content = json.loads(msg.body)
         performative = msg.get_metadata("performative")
+        # Answers about another service are old messages.
+        if content.get("service_id") != self.agent.get("service")["service_id"]:
+            logger.warning(
+                "Agent[{}]: Ignoring a response about another service.".format(self.agent.name)
+            )
+            self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
+            return
+
         if performative == ACCEPT_PERFORMATIVE:
-            if not self.message_matches_pending_offer(content):
-                logger.warning(
-                    "Agent[{}]: Ignoring stale or mismatched acceptance.".format(
-                        self.agent.name
-                    )
-                )
-                self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
-                return
-            active = self.activate_pending_offer(content)
             # Handle acceptance by the customer or station
             try:
-                context = self.create_service_context(
-                    service_id=active["service_id"],
-                    user_id=active["user_id"],
-                    transport_id=active["transport_id"],
-                    origin=active["origin"],
-                    destination=active["destination"],
-                    emit_requested=False,
-                )
-                if context is None:
-                    raise RuntimeError("Unable to create Taxi metrics service context.")
-                if not self.assign_service(self.agent.jid):
-                    raise RuntimeError("Unable to emit Taxi service assignment.")
                 logger.debug(
                     "Agent[{}]: The agent got accept from [{}]".format(
                         self.agent.name, content["customer_id"]
                     )
                 )
 
+                # Event: service_assigned
+                self.agent.events_store.emit(
+                    event_type="service_assigned",
+                    details=dict(self.agent.get("service")),
+                )
 
                 await self.inform_customer(
                     customer_id=content["customer_id"], status=TRANSPORT_MOVING_TO_CUSTOMER
@@ -1375,25 +454,11 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                     origin=content["origin"], dest=content["dest"]
                 )
 
-                (
-                    distance,
-                    osrm_duration,
-                    speed_based_duration,
-                ) = await self.agent.move_to(
-                    content["origin"]
-                )
-
-                if not self.set_pending_movement("approach", distance):
-                    logger.warning(
-                        "Agent[{}]: Could not register Taxi approach movement.".format(
-                            self.agent.name
-                        )
-                    )
+                await self.agent.move_to(content["origin"])
 
                 self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
                 self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
                 return
-
 
             except PathRequestException:
                 logger.error(
@@ -1402,8 +467,11 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                     )
                 )
 
-                self.fail_service("approach_route_failed")
-                self.discard_pending_movement()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="approach_route_failed"),
+                )
                 await self.cancel_proposal(
                     content["customer_id"],
                     {
@@ -1411,8 +479,7 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                         "failure_reason": "approach_route_failed",
                     },
                 )
-                self.clear_service_context()
-                self.clear_active_message_context()
+                self.agent.set("service", None)
                 self.agent.remove_assigned_customer()
                 self.agent.status = TRANSPORT_WAITING
                 self.agent.set_available()
@@ -1420,9 +487,11 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                 return
 
             except AlreadyInDestination:
-
-                self.set_pending_movement("approach", 0)
-                self.complete_pending_movement()
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(self.agent.get("service"), phase="approach", distance_m=0.0),
+                )
                 await self.inform_customer(
                     customer_id=content["customer_id"], status=TRANSPORT_IN_CUSTOMER_PLACE
                 )
@@ -1437,8 +506,11 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                     )
                 )
 
-                self.fail_service("approach_unexpected_error")
-                self.discard_pending_movement()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="approach_unexpected_error"),
+                )
                 await self.cancel_proposal(
                     content["customer_id"],
                     {
@@ -1446,8 +518,7 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                         "failure_reason": "approach_unexpected_error",
                     },
                 )
-                self.clear_service_context()
-                self.clear_active_message_context()
+                self.agent.set("service", None)
                 self.agent.remove_assigned_customer()
                 self.agent.status = TRANSPORT_WAITING
                 self.agent.set_available()
@@ -1455,18 +526,10 @@ class TaxiWaitingForApprovalState(TaxiStrategyBehaviour):
                 return
 
         elif performative == REFUSE_PERFORMATIVE:
-            if not self.message_matches_pending_offer(content):
-                logger.warning(
-                    "Agent[{}]: Ignoring stale or mismatched refusal.".format(
-                        self.agent.name
-                    )
-                )
-                self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
-                return
             logger.debug(
                 "Agent[{}]: The agent got refusal from customer/station".format(self.agent.name)
             )
-            self.clear_pending_offer()
+            self.agent.set("service", None)
             self.set_next_state(TRANSPORT_WAITING)
             return
 
@@ -1482,13 +545,14 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
     MovingBehaviour. This state monitors arrival and listens briefly for
     customer messages while the approach is in progress.
 
-    A matching REFUSE_PERFORMATIVE represents cancellation before pickup. The
-    service is failed, the pending approach movement is discarded, assignment
-    state is cleared, and the Taxi returns to waiting.
+    A REFUSE_PERFORMATIVE about the current service represents cancellation
+    before pickup. ``service_failed`` is emitted, the incomplete approach
+    movement is not, assignment state is cleared, and the Taxi returns to
+    waiting.
 
-    When physical arrival is confirmed, the pending approach movement is
-    emitted as ``movement_completed`` and the customer is informed that the
-    Taxi is at the pickup location.
+    When physical arrival is confirmed, the approach movement is emitted as
+    ``movement_completed`` with the route distance and the customer is
+    informed that the Taxi is at the pickup location.
     """
     async def on_start(self):
         """
@@ -1506,13 +570,13 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
         messages with a short timeout and otherwise remains in
         ``TRANSPORT_MOVING_TO_CUSTOMER``.
 
-        Matching customer refusal emits ``service_failed`` with
-        ``customer_cancelled_before_pickup`` and discards the incomplete approach
-        movement.
+        A customer refusal about the current service emits ``service_failed``
+        with ``customer_cancelled_before_pickup``; the incomplete approach
+        movement is not emitted.
 
-        Physical arrival completes the pending ``approach`` movement, informs the
-        customer with ``TRANSPORT_IN_CUSTOMER_PLACE``, and advances to
-        ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
+        Physical arrival emits the ``approach`` ``movement_completed`` with the
+        route distance, informs the customer with ``TRANSPORT_IN_CUSTOMER_PLACE``,
+        and advances to ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
 
         Existing route and unexpected-error recovery returns the Taxi to waiting.
         """
@@ -1539,12 +603,8 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                         except (json.JSONDecodeError, TypeError):
                             self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
                             return
-                        if not self.message_matches_active_service(content):
-                            logger.warning(
-                                "Agent[{}]: Ignoring stale refusal while moving to customer.".format(
-                                    self.agent.name
-                                )
-                            )
+                        # A refusal about another service is an old message.
+                        if content.get("service_id") != self.agent.get("service")["service_id"]:
                             self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
                             return
                         logger.debug(
@@ -1553,8 +613,11 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                             )
                         )
 
-                        self.fail_service("customer_cancelled_before_pickup")
-                        self.discard_pending_movement()
+                        # Event: service_failed
+                        self.agent.events_store.emit(
+                            event_type="service_failed",
+                            details=dict(self.agent.get("service"), failure_reason="customer_cancelled_before_pickup"),
+                        )
                         await self.cancel_proposal(
                             customer_id,
                             {
@@ -1562,8 +625,7 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                                 "failure_reason": "customer_cancelled_before_pickup",
                             },
                         )
-                        self.clear_service_context()
-                        self.clear_active_message_context()
+                        self.agent.set("service", None)
                         self.agent.remove_assigned_customer()
                         self.agent.status = TRANSPORT_WAITING
                         self.agent.set_available()
@@ -1578,7 +640,11 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                         self.agent.agent_id, self.agent.status
                     )
                 )
-                self.complete_pending_movement()
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(self.agent.get("service"), phase="approach", distance_m=float(self.agent.last_route_distance)),
+                )
                 await self.inform_customer(
                     customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE
                 )
@@ -1592,8 +658,11 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                     self.agent.name, customer_id
                 )
             )
-            self.fail_service("approach_route_failed")
-            self.discard_pending_movement()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="approach_route_failed"),
+            )
             await self.cancel_proposal(
                 customer_id,
                 {
@@ -1601,8 +670,7 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                     "failure_reason": "approach_route_failed",
                 },
             )
-            self.clear_service_context()
-            self.clear_active_message_context()
+            self.agent.set("service", None)
             self.agent.remove_assigned_customer()
             self.agent.status = TRANSPORT_WAITING
             self.agent.set_available()
@@ -1610,10 +678,11 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
             return
 
         except AlreadyInDestination:
-
-            if not self.complete_pending_movement():
-                self.set_pending_movement("approach", 0)
-                self.complete_pending_movement()
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="approach", distance_m=float(self.agent.last_route_distance)),
+            )
             await self.inform_customer(
                 customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE
             )
@@ -1624,8 +693,11 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
             logger.error(
                 "Unexpected error in transport [{}]: {}".format(self.agent.name, e)
             )
-            self.fail_service("approach_unexpected_error")
-            self.discard_pending_movement()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="approach_unexpected_error"),
+            )
             await self.cancel_proposal(
                 customer_id,
                 {
@@ -1633,8 +705,7 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                     "failure_reason": "approach_unexpected_error",
                 },
             )
-            self.clear_service_context()
-            self.clear_active_message_context()
+            self.agent.set("service", None)
             self.agent.remove_assigned_customer()
             self.agent.status = TRANSPORT_WAITING
             self.agent.set_available()
@@ -1674,8 +745,8 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
         - transfers the customer into onboard state;
         - emits ``service_started``;
         - clears the pre-pickup assignment;
-        - plans movement to the service destination;
-        - registers the route as pending ``phase="service"`` movement.
+        - plans movement to the service destination (its ``movement_completed``
+          is emitted on arrival, in ``TaxiMovingToCustomerDestState``).
 
         Successful planning advances to
         ``TRANSPORT_MOVING_TO_DESTINATION``.
@@ -1698,7 +769,8 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
         content = json.loads(msg.body)
         performative = msg.get_metadata("performative")
 
-        if performative in (INFORM_PERFORMATIVE, CANCEL_PERFORMATIVE) and not self.message_matches_active_service(content):
+        # Messages about another service are old messages.
+        if content.get("service_id") != self.agent.get("service")["service_id"]:
             logger.warning(
                 "Agent[{}]: Ignoring stale message at customer pickup.".format(
                     self.agent.name
@@ -1724,11 +796,14 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
 
                         self.agent.add_customer_in_transport(
                             customer_id=customer_id, dest=dest,
-                            service_id=self.get_service_context()["service_id"],
+                            service_id=self.agent.get("service")["service_id"],
                         )
-                        if not self.start_service(self.agent.jid):
-                            raise RuntimeError("Unable to emit Taxi service start.")
 
+                        # Event: service_started
+                        self.agent.events_store.emit(
+                            event_type="service_started",
+                            details=dict(self.agent.get("service")),
+                        )
 
                         await self.unassigned_taxicustomer()
 
@@ -1736,27 +811,17 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                             "Agent[{}]: The agent on route to [{}] destination.".format(self.agent.name, customer_id)
                         )
 
-
-                        (
-                            distance,
-                            osrm_duration,
-                            speed_based_duration,
-                        ) = await self.agent.move_to(dest)
-
-                        if not self.set_pending_movement("service", distance):
-                            logger.warning(
-                                "Agent[{}]: Could not register Taxi service movement.".format(
-                                    self.agent.name
-                                )
-                            )
+                        await self.agent.move_to(dest)
 
                         self.agent.status = TRANSPORT_MOVING_TO_DESTINATION
                         self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION)
 
                     except PathRequestException:
-
-                        self.fail_service("service_route_failed")
-                        self.discard_pending_movement()
+                        # Event: service_failed
+                        self.agent.events_store.emit(
+                            event_type="service_failed",
+                            details=dict(self.agent.get("service"), failure_reason="service_route_failed"),
+                        )
                         await self.cancel_customer(
                             customer_id=customer_id,
                             data={
@@ -1764,8 +829,7 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                                 "failure_reason": "service_route_failed",
                             },
                         )
-                        self.clear_service_context()
-                        self.clear_active_message_context()
+                        self.agent.set("service", None)
 
                         if customer_id in self.agent.get("current_customer"):
                             self.agent.remove_customer_in_transport(customer_id)
@@ -1776,8 +840,11 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                         return
 
                     except AlreadyInDestination:
-                        self.set_pending_movement("service", 0)
-                        self.complete_pending_movement()
+                        # Event: movement_completed
+                        self.agent.events_store.emit(
+                            event_type="movement_completed",
+                            details=dict(self.agent.get("service"), phase="service", distance_m=0.0),
+                        )
                         await self.inform_customer(
                             customer_id=customer_id, status=CUSTOMER_IN_DEST
                         )
@@ -1786,14 +853,16 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                         return
 
                     except Exception as e:
-
                         logger.error(
                             "Unexpected error in transport [{}]: {}".format(
                                 self.agent.name, e
                             )
                         )
-                        self.fail_service("service_unexpected_error")
-                        self.discard_pending_movement()
+                        # Event: service_failed
+                        self.agent.events_store.emit(
+                            event_type="service_failed",
+                            details=dict(self.agent.get("service"), failure_reason="service_unexpected_error"),
+                        )
                         await self.cancel_customer(
                             customer_id=customer_id,
                             data={
@@ -1805,19 +874,19 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                         if customer_id in self.agent.get("current_customer"):
                             self.agent.remove_customer_in_transport(customer_id)
 
-                        self.clear_service_context()
-                        self.clear_active_message_context()
+                        self.agent.set("service", None)
                         self.agent.status = TRANSPORT_WAITING
                         self.agent.set_available()
                         self.set_next_state(TRANSPORT_WAITING)
                         return
 
-
         elif performative == CANCEL_PERFORMATIVE:
-            self.fail_service("customer_cancelled_at_pickup")
-            self.discard_pending_movement()
-            self.clear_service_context()
-            self.clear_active_message_context()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="customer_cancelled_at_pickup"),
+            )
+            self.agent.set("service", None)
 
             if self.agent.get("assigned_customer"):
                 self.agent.remove_assigned_customer()
@@ -1845,8 +914,8 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
     MovableMixin performs physical position updates. This FSM state polls
     destination completion while the customer remains onboard.
 
-    Confirmed arrival emits the pending ``phase="service"``
-    ``movement_completed`` event and informs the customer with
+    Confirmed arrival emits the ``phase="service"`` ``movement_completed``
+    event with the route distance and informs the customer with
     ``CUSTOMER_IN_DEST``.
 
     The Taxi then waits in ``TRANSPORT_ARRIVED_AT_DESTINATION`` for the
@@ -1867,15 +936,15 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
         While physical movement remains incomplete, the state sleeps for one
         second and remains active.
 
-        Arrival completes the pending ``service`` movement and informs the
-        customer that the destination has been reached.
+        Arrival emits the ``service`` movement and informs the customer that
+        the destination has been reached.
 
         Route or unexpected service errors emit ``service_failed``, cancel the
         customer interaction, remove onboard state, restore Taxi availability, and
         return to waiting.
 
-        An AlreadyInDestination path completes an existing pending movement or,
-        when none exists, records an explicit zero-distance service movement.
+        An AlreadyInDestination path emits the ``service`` movement with the
+        last route distance.
         """
         customers = self.get("current_customer")
         customer_id = next(iter(customers.items()))[0]
@@ -1892,8 +961,11 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
                     )
                 )
 
-
-                self.complete_pending_movement()
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(self.agent.get("service"), phase="service", distance_m=float(self.agent.last_route_distance)),
+                )
                 await self.inform_customer(
                     customer_id=customer_id, status=CUSTOMER_IN_DEST
                 )
@@ -1906,8 +978,11 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
                     self.agent.name, customer_id
                 )
             )
-            self.fail_service("service_route_failed")
-            self.discard_pending_movement()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="service_route_failed"),
+            )
             await self.cancel_customer(
                 customer_id=customer_id,
                 data={
@@ -1915,8 +990,7 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
                     "failure_reason": "service_route_failed",
                 },
             )
-            self.clear_service_context()
-            self.clear_active_message_context()
+            self.agent.set("service", None)
 
             if customer_id in self.agent.get("current_customer"):
                 self.agent.remove_customer_in_transport(customer_id)
@@ -1927,10 +1001,11 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
             return
 
         except AlreadyInDestination:
-
-            if not self.complete_pending_movement():
-                self.set_pending_movement("service", 0)
-                self.complete_pending_movement()
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="service", distance_m=float(self.agent.last_route_distance)),
+            )
             await self.inform_customer(
                 customer_id=customer_id, status=CUSTOMER_IN_DEST
             )
@@ -1945,8 +1020,11 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
                 )
             )
 
-            self.fail_service("service_unexpected_error")
-            self.discard_pending_movement()
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="service_unexpected_error"),
+            )
             await self.cancel_customer(
                 customer_id=customer_id,
                 data={
@@ -1954,8 +1032,7 @@ class TaxiMovingToCustomerDestState(TaxiStrategyBehaviour):
                     "failure_reason": "service_unexpected_error",
                 },
             )
-            self.clear_service_context()
-            self.clear_active_message_context()
+            self.agent.set("service", None)
 
             if customer_id in self.agent.get("current_customer"):
                 self.agent.remove_customer_in_transport(customer_id)
@@ -1969,12 +1046,11 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
     """
     Wait for customer confirmation after physical arrival at destination.
 
-    Taxi arrival alone does not complete the canonical service lifecycle.
-    Completion is owned by the customer side.
+    Taxi arrival alone does not complete the service: the customer emits
+    ``service_completed``.
 
-    When a matching INFORM_PERFORMATIVE confirms ``CUSTOMER_IN_DEST``, the
-    Taxi mirrors that already emitted terminal state with
-    ``mark_service_completed()``, removes the onboard customer, increments its
+    When an INFORM_PERFORMATIVE about the current service confirms
+    ``CUSTOMER_IN_DEST``, the Taxi removes the onboard customer, increments its
     completed-assignment counter, and remains busy while entering the return
     phase.
 
@@ -1992,12 +1068,12 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
         """
         Resolve the customer-side terminal service message.
 
-        Matching INFORM_PERFORMATIVE with ``CUSTOMER_IN_DEST`` mirrors successful
-        completion locally without emitting a second ``service_completed`` event.
+        INFORM_PERFORMATIVE with ``CUSTOMER_IN_DEST`` emits nothing: the
+        customer already emitted ``service_completed``.
 
-        The onboard customer is removed, active message correlation is cleared,
-        the completed-assignment counter is incremented, and the Taxi enters
-        ``TRANSPORT_WAITING_FOR_RETURN`` while remaining unavailable.
+        The onboard customer is removed, the completed-assignment counter is
+        incremented, and the Taxi enters ``TRANSPORT_WAITING_FOR_RETURN`` while
+        remaining unavailable.
 
         Matching cancellation emits ``service_failed`` with
         ``customer_cancelled_at_destination`` and restores normal Taxi
@@ -2017,7 +1093,8 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
             content = json.loads(msg.body)
             performative = msg.get_metadata("performative")
 
-            if performative in (INFORM_PERFORMATIVE, CANCEL_PERFORMATIVE) and not self.message_matches_active_service(content):
+            # Messages about another service are old messages.
+            if content.get("service_id") != self.agent.get("service")["service_id"]:
                 logger.warning(
                     "Agent[{}]: Ignoring stale message at service completion.".format(
                         self.agent.name
@@ -2032,14 +1109,9 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
 
                     if status == CUSTOMER_IN_DEST:
 
-                        if not self.mark_service_completed():
-                            logger.warning(
-                                "Agent[{}]: Could not mirror completed Taxi service.".format(
-                                    self.agent.name
-                                )
-                            )
+                        # The customer emits service_completed. The Taxi keeps
+                        # ``service`` until its return movement is emitted.
                         self.agent.remove_customer_in_transport(customer_id)
-                        self.clear_active_message_context()
 
                         self.agent.increment_completed_assignments()
                         self.agent.status = TRANSPORT_WAITING_FOR_RETURN
@@ -2053,12 +1125,13 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
                         self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
                         return
 
-
             elif performative == CANCEL_PERFORMATIVE:
-                self.fail_service("customer_cancelled_at_destination")
-                self.discard_pending_movement()
-                self.clear_service_context()
-                self.clear_active_message_context()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="customer_cancelled_at_destination"),
+                )
+                self.agent.set("service", None)
 
                 if customer_id in self.agent.get("current_customer"):
                     self.agent.remove_customer_in_transport(customer_id)
@@ -2084,12 +1157,11 @@ class TaxiWaitingForReturnState(TaxiStrategyBehaviour):
     accepted only when they contain the matching ``request_type`` and a
     ``return_position``.
 
-    Once a return point is available, route movement is started and registered
-    as canonical ``phase="auxiliary"`` movement.
+    Once a return point is available, route movement is started; its
+    ``phase="auxiliary"`` movement is emitted on arrival.
 
-    Because the completed service context is currently retained until return
-    finishes, this auxiliary movement may inherit that service's canonical
-    identifiers.
+    The identifiers of the completed service are kept until the return
+    finishes, so the auxiliary movement carries them.
     """
 
     async def on_start(self):
@@ -2113,12 +1185,11 @@ class TaxiWaitingForReturnState(TaxiStrategyBehaviour):
         return-point waiting.
 
         A valid point is stored and passed to ``move_to()``. Successful route
-        planning registers pending ``phase="auxiliary"`` movement and advances to
-        movement monitoring.
+        planning advances to movement monitoring.
 
         When the Taxi is already at the assigned return point, an explicit
-        zero-distance auxiliary movement is emitted, the completed service context
-        is cleared, the return point is removed, and the Taxi becomes available.
+        zero-distance auxiliary movement is emitted, the service identifiers are
+        cleared, the return point is removed, and the Taxi becomes available.
 
         Route-resolution errors clear the unusable return point and retry
         FleetManager resolution without failing the already completed customer
@@ -2182,21 +1253,7 @@ class TaxiWaitingForReturnState(TaxiStrategyBehaviour):
         )
 
         try:
-            (
-                distance,
-                osrm_duration,
-                speed_based_duration,
-            ) = await self.agent.move_to(
-                return_position
-            )
-            if not self.set_pending_movement(
-                "auxiliary", distance, require_service=False
-            ):
-                logger.warning(
-                    "Agent[{}]: Could not register Taxi return movement.".format(
-                        self.agent.name
-                    )
-                )
+            await self.agent.move_to(return_position)
 
             self.agent.status = TRANSPORT_MOVING_TO_RETURN
             self.set_next_state(
@@ -2212,9 +1269,12 @@ class TaxiWaitingForReturnState(TaxiStrategyBehaviour):
                 )
             )
 
-            self.set_pending_movement("auxiliary", 0, require_service=False)
-            self.complete_pending_movement()
-            self.clear_service_context()
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="auxiliary", distance_m=0.0),
+            )
+            self.agent.set("service", None)
             self.agent.clear_return_position()
             self.agent.status = TRANSPORT_WAITING
             self.agent.set_available()
@@ -2263,12 +1323,12 @@ class TaxiMovingToReturnState(TaxiStrategyBehaviour):
     The Taxi remains unavailable while MovableMixin performs physical return
     movement.
 
-    Arrival completes the pending auxiliary movement, clears the retained
-    completed service context and return position, restores normal Taxi
-    availability, and transitions to ``TRANSPORT_WAITING``.
+    Arrival emits the auxiliary movement, clears the service identifiers and
+    the return position, restores normal Taxi availability, and transitions to
+    ``TRANSPORT_WAITING``.
 
-    If the return position disappears before arrival, the pending movement is
-    discarded and the FSM returns to return-point resolution.
+    If the return position disappears before arrival, no movement is emitted
+    and the FSM returns to return-point resolution.
     """
 
     async def on_start(self):
@@ -2283,15 +1343,15 @@ class TaxiMovingToReturnState(TaxiStrategyBehaviour):
         """
         Monitor auxiliary Taxi return movement until completion.
 
-        Missing return-point state discards the pending movement and returns to
-        ``TRANSPORT_WAITING_FOR_RETURN``.
+        Missing return-point state returns to ``TRANSPORT_WAITING_FOR_RETURN``
+        without emitting a movement.
 
         While physical movement continues, the state sleeps for one second and
         remains active.
 
-        Confirmed arrival emits the pending ``movement_completed``, clears the
-        retained service and return contexts, marks the Taxi available, and returns
-        the FSM to ``TRANSPORT_WAITING``.
+        Confirmed arrival emits the auxiliary ``movement_completed``, clears the
+        service identifiers and the return position, marks the Taxi available,
+        and returns the FSM to ``TRANSPORT_WAITING``.
         """
         return_position = self.agent.get_return_position()
 
@@ -2301,7 +1361,6 @@ class TaxiMovingToReturnState(TaxiStrategyBehaviour):
                     self.agent.name
                 )
             )
-            self.discard_pending_movement()
 
             self.agent.status = TRANSPORT_WAITING_FOR_RETURN
 
@@ -2326,8 +1385,12 @@ class TaxiMovingToReturnState(TaxiStrategyBehaviour):
             )
         )
 
-        self.complete_pending_movement()
-        self.clear_service_context()
+        # Event: movement_completed
+        self.agent.events_store.emit(
+            event_type="movement_completed",
+            details=dict(self.agent.get("service"), phase="auxiliary", distance_m=float(self.agent.last_route_distance)),
+        )
+        self.agent.set("service", None)
         self.agent.clear_return_position()
 
         self.agent.status = TRANSPORT_WAITING
@@ -2346,10 +1409,10 @@ class FSMTaxiBehaviour(FSMSimfleetBehaviour):
     The FSM implements one complete Taxi service cycle:
 
     ``TRANSPORT_WAITING``
-        Receive and validate customer requests.
+        Receive customer requests.
 
     ``TRANSPORT_WAITING_FOR_APPROVAL``
-        Resolve a pending Taxi proposal.
+        Resolve the answer to the Taxi proposal.
 
     ``TRANSPORT_MOVING_TO_CUSTOMER``
         Monitor approach movement to pickup.
@@ -2430,7 +1493,6 @@ class FSMTaxiBehaviour(FSMSimfleetBehaviour):
         self.add_transition(TRANSPORT_MOVING_TO_RETURN, TRANSPORT_MOVING_TO_RETURN)
         self.add_transition(TRANSPORT_MOVING_TO_RETURN, TRANSPORT_WAITING_FOR_RETURN)
         self.add_transition(TRANSPORT_MOVING_TO_RETURN, TRANSPORT_WAITING)
-
 
         # Additional transitions for customer movement and destination states
         self.add_transition(TRANSPORT_MOVING_TO_CUSTOMER, TRANSPORT_MOVING_TO_CUSTOMER)  # Still en route to customer

@@ -1,4 +1,3 @@
-import math
 from uuid import uuid4
 import json
 
@@ -35,1111 +34,30 @@ from simfleet.utils.status import TRANSPORT_WAITING, TRANSPORT_WAITING_FOR_APPRO
 
 class ElectricTaxiStrategyBehaviour(State):
     """
-    Base SPADE State shared by the ElectricTaxi transport FSM.
+    Base SPADE State shared by the ElectricTaxi transport FSMs.
 
-    The class combines two independent canonical lifecycles:
+    The class provides the common ElectricTaxi helpers:
 
-    Mobility service lifecycle
-        Correlates customer negotiation and execution through ``service_id``
-        and emits schema-1.0 service and movement events.
+    - REQUEST_PROTOCOL messaging with customers;
+    - charging-station selection and access requests;
+    - autonomy checks;
+    - Taxi-style return-point requests.
 
-    Charging lifecycle
-        Correlates one charging attempt through an independent ``charging_id``
-        and emits ``charging_arrived``, ``charging_started``, and
-        ``charging_completed``.
+    The ElectricTaxi keeps two independent records in the agent:
 
-    It also provides common ElectricTaxi messaging helpers, charging-station
-    selection context, autonomy-related helpers, and Taxi-style return-point
-    requests.
+    - ``self.agent.get("service")``: the current customer service
+      (``service_id``, ``modality``, ``user_id``, ``transport_id``). The
+      customer creates the ``service_id``.
+    - ``self.agent.get("charging")``: the current charging session
+      (``charging_id``, ``modality``, ``transport_id``, ``station_id``). The
+      ElectricTaxi creates the ``charging_id``.
 
-    ``service_id`` and ``charging_id`` belong to different metric entities and
-    must never be substituted for one another.
-
-    Although its service contract closely mirrors TaxiStrategyBehaviour, this
-    class currently inherits directly from SPADE State and maintains its own
-    implementation rather than inheriting the Taxi strategy class.
+    The two identifiers belong to different metric entities. Each state emits
+    its events directly with ``self.agent.events_store.emit``.
 
     This class is an FSM state helper; state registration and transitions
-    belong to FSMElectricTaxiBehaviour.
+    belong to FSMElectricTaxiBehaviour and FSMNPRElectricTaxiBehaviour.
     """
-
-
-    METRICS_MODALITY = "electric_taxi"
-    _METRICS_SERVICE_CONTEXT_ATTR = "_metrics_service_context"
-    _METRICS_PENDING_MOVEMENT_ATTR = "_metrics_pending_movement"
-    _METRICS_MOVEMENT_PHASES = {"approach", "service", "auxiliary"}
-
-    def _metrics_modality(self):
-        """
-        Return the canonical ElectricTaxi mobility modality.
-
-        Returns:
-            str: ``"electric_taxi"``.
-
-        Raises:
-            ValueError: If the concrete strategy does not define
-                ``METRICS_MODALITY``.
-        """
-        modality = self.METRICS_MODALITY
-        if modality is None:
-            raise ValueError(
-                "A concrete metrics strategy must declare METRICS_MODALITY."
-            )
-        return modality
-
-    def get_service_context(self):
-        """
-        Return the active canonical mobility-service context.
-
-        Returns:
-            dict | None: Current schema-1.0 service context.
-        """
-        return getattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-
-    def create_service_context(
-        self,
-        service_id=None,
-        user_id=None,
-        transport_id=None,
-        origin=None,
-        destination=None,
-        emit_requested=False,
-    ):
-        """
-        Create and store one canonical ElectricTaxi service context.
-
-        Transport-side ElectricTaxi normally reuses the ``service_id`` created by
-        the customer. A new identifier may be generated locally only when
-        ``emit_requested`` is True.
-
-        Existing unfinished or uncleared contexts are never silently replaced.
-
-        Args:
-            service_id: Existing logical customer-service identifier.
-            user_id: Customer JID.
-            transport_id: Optional ElectricTaxi JID.
-            origin: Customer-service origin.
-            destination: Customer-service destination.
-            emit_requested (bool): Whether this agent owns and emits the initial
-                ``service_requested`` event.
-
-        Returns:
-            dict | None: Created or reusable service context.
-        """
-        current = self.get_service_context()
-        if current is not None:
-            requested_id = str(service_id) if service_id is not None else None
-            if (
-                current.get("terminal_status") is None
-                and (
-                    requested_id is None
-                    or current.get("service_id") == requested_id
-                )
-            ):
-                return current
-            logger.warning(
-                "Agent[{}]: Refusing to replace metrics service context [{}] "
-                "with [{}] before it is cleared.".format(
-                    self.agent.name,
-                    current.get("service_id"),
-                    requested_id,
-                )
-            )
-            return None
-
-        if service_id is None:
-            if not emit_requested:
-                logger.warning(
-                    "Agent[{}]: A transport-side metrics context requires "
-                    "the customer-created service_id.".format(self.agent.name)
-                )
-                return None
-            service_id = str(uuid4())
-        else:
-            service_id = str(service_id)
-
-        if not emit_requested and user_id is None:
-            logger.warning(
-                "Agent[{}]: A transport-side metrics context requires user_id.".format(
-                    self.agent.name
-                )
-            )
-            return None
-
-        context = {
-            "service_id": service_id,
-            "modality": self._metrics_modality(),
-            "user_id": self.agent.bare_jid(
-                user_id if user_id is not None else self.agent.jid
-            ),
-            "transport_id": self.agent.bare_jid(transport_id),
-            "origin": origin,
-            "destination": destination,
-            "requested": True,
-            "request_emitted": False,
-            "assigned": False,
-            "started": False,
-            "terminal_status": None,
-            "pending_movement": None,
-        }
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            context,
-        )
-
-        if emit_requested:
-            details = self._service_event_details(context)
-            details["origin"] = origin
-            details["destination"] = destination
-            self.agent.events_store.emit(
-                event_type="service_requested",
-                details=details,
-            )
-            context["request_emitted"] = True
-
-        return context
-
-    def get_or_create_service_context(self, **kwargs):
-        """
-        Return the matching active service context or create a new one.
-
-        An explicitly supplied service identifier must match any existing active
-        context.
-
-        Args:
-            **kwargs: Arguments forwarded to ``create_service_context()``.
-
-        Returns:
-            dict | None: Matching or newly created service context.
-        """
-        context = self.get_service_context()
-        service_id = kwargs.get("service_id")
-        if context is not None:
-            if (
-                service_id is None
-                or context.get("service_id") == str(service_id)
-            ):
-                return context
-            logger.warning(
-                "Agent[{}]: Message/service context mismatch: [{}] != [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                    service_id,
-                )
-            )
-            return None
-        return self.create_service_context(**kwargs)
-
-    def clear_service_context(self):
-        """
-        Clear a terminal ElectricTaxi service context when no movement remains.
-
-        Unfinished services and contexts that still own pending movement are
-        deliberately retained.
-
-        Returns:
-            bool: True when no service context remains.
-        """
-        context = self.get_service_context()
-        if context is None:
-            return True
-        if context.get("terminal_status") is None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear unfinished metrics service [{}].".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        if context.get("pending_movement") is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to clear metrics service [{}] with a "
-                "pending movement.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-        setattr(
-            self.agent,
-            self._METRICS_SERVICE_CONTEXT_ATTR,
-            None,
-        )
-        return True
-
-    def _service_event_details(self, context=None):
-        """
-        Build canonical identifiers shared by mobility-service events.
-
-        Returns:
-            dict | None: Modality, service, user, and transport identifiers.
-        """
-        context = context or self.get_service_context()
-        if context is None:
-            return None
-        return {
-            "modality": context["modality"],
-            "service_id": context["service_id"],
-            "user_id": context.get("user_id"),
-            "transport_id": context.get("transport_id"),
-        }
-
-    def add_service_identifiers(
-        self,
-        content=None,
-        context=None,
-        transport_id=None,
-    ):
-        """
-        Add canonical service identifiers to a copied outgoing payload.
-
-        Args:
-            content (dict | None): Existing payload.
-            context (dict | None): Service context.
-            transport_id: Optional ElectricTaxi identifier to bind.
-
-        Returns:
-            dict: Payload extended with canonical identifiers.
-
-        Raises:
-            ValueError: If no service context is available.
-        """
-        context = context or self.get_service_context()
-        if context is None:
-            raise ValueError("Cannot propagate identifiers without a service context.")
-        result = dict(content or {})
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        result.update(self._service_event_details(context))
-        return result
-
-    def message_matches_service(self, content, context=None):
-        """
-        Validate that a message belongs to the expected ElectricTaxi service.
-
-        Service ID, modality, user identifier, and any established transport
-        identifier must match the active service context.
-
-        Returns:
-            bool: True when the message belongs to the expected service.
-        """
-        context = context or self.get_service_context()
-        if context is None or not isinstance(content, dict):
-            return False
-
-        for key in ("service_id", "modality", "user_id"):
-            if content.get(key) is None:
-                return False
-
-        if str(content["service_id"]) != context["service_id"]:
-            return False
-        if content["modality"] != context["modality"]:
-            return False
-        if self.agent.bare_jid(content["user_id"]) != context.get("user_id"):
-            return False
-
-        expected_transport = context.get("transport_id")
-        received_transport = content.get("transport_id")
-        if expected_transport is not None:
-            if received_transport is None:
-                return False
-            if self.agent.bare_jid(received_transport) != expected_transport:
-                return False
-        return True
-
-    def mark_service_assigned(self, transport_id):
-        """
-        Mirror ElectricTaxi assignment state without emitting a canonical event.
-
-        Returns:
-            bool: True when the local assignment is valid.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return context.get("transport_id") == transport_id
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        return True
-
-    def mark_service_started(self, transport_id=None):
-        """
-        Mirror mobility-service start without emitting a canonical event.
-
-        Returns:
-            bool: True when the service context can be marked started.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if transport_id is not None:
-            transport_id = self.agent.bare_jid(transport_id)
-            if (
-                context.get("transport_id") is not None
-                and context.get("transport_id") != transport_id
-            ):
-                return False
-            context["transport_id"] = transport_id
-        if context.get("transport_id") is None:
-            return False
-        context["assigned"] = True
-        context["started"] = True
-        return True
-
-    def mark_service_completed(self):
-        """
-        Mirror successful completion already emitted by the customer.
-
-        No second ``service_completed`` event is emitted.
-
-        Returns:
-            bool: True when completion is valid or already mirrored.
-        """
-        context = self.get_service_context()
-        if context is None:
-            return False
-        if context.get("terminal_status") is not None:
-            return context.get("terminal_status") == "completed"
-        if not context.get("started"):
-            return False
-        context["terminal_status"] = "completed"
-        return True
-
-    def assign_service(self, transport_id, extra_details=None):
-        """
-        Mark the mobility service assigned and emit ``service_assigned`` once.
-
-        Returns:
-            bool: True when assignment was newly recorded and emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        transport_id = self.agent.bare_jid(transport_id)
-        if transport_id is None:
-            return False
-        if context.get("assigned"):
-            return False
-
-        context["transport_id"] = transport_id
-        context["assigned"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_assigned",
-            details=details,
-        )
-        return True
-
-    def start_service(self, transport_id=None, extra_details=None):
-        """
-        Mark customer transport as started and emit ``service_started``.
-
-        Returns:
-            bool: True when service start was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if context.get("started"):
-            return False
-        if transport_id is not None:
-            context["transport_id"] = self.agent.bare_jid(transport_id)
-        if context.get("transport_id") is None:
-            return False
-
-        context["started"] = True
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_started",
-            details=details,
-        )
-        return True
-
-    def complete_service(self, extra_details=None):
-        """
-        Mark the service completed and emit ``service_completed``.
-
-        The helper requires an already started service. The current ElectricTaxi
-        FSM normally mirrors customer-owned completion through
-        ``mark_service_completed()``.
-
-        Returns:
-            bool: True when completion was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-        if not context.get("started"):
-            logger.warning(
-                "Agent[{}]: Refusing to complete service [{}] before it starts.".format(
-                    self.agent.name,
-                    context.get("service_id"),
-                )
-            )
-            return False
-
-        context["terminal_status"] = "completed"
-        details = self._service_event_details(context)
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_completed",
-            details=details,
-        )
-        return True
-
-    def fail_service(self, failure_reason=None, extra_details=None):
-        """
-        Mark the active mobility service failed and emit ``service_failed``.
-
-        Failure may occur before or after service start, but only one terminal
-        status may be recorded.
-
-        Returns:
-            bool: True when failure was newly emitted.
-        """
-        context = self.get_service_context()
-        if context is None or context.get("terminal_status") is not None:
-            return False
-
-        context["terminal_status"] = "failed"
-        details = self._service_event_details(context)
-        if failure_reason is not None:
-            details["failure_reason"] = failure_reason
-        details.update(extra_details or {})
-        self.agent.events_store.emit(
-            event_type="service_failed",
-            details=details,
-        )
-        return True
-
-    def set_pending_movement(
-        self,
-        phase,
-        distance_m,
-        extra_details=None,
-        require_service=True,
-    ):
-        """
-        Register one planned ElectricTaxi movement for deferred metric emission.
-
-        ``movement_completed`` is emitted only after physical completion is
-        confirmed.
-
-        Canonical phases are ``approach``, ``service``, and ``auxiliary``.
-        ``require_service=False`` allows operational movements such as travel to a
-        charging station or Taxi return movement without requiring an active
-        customer service.
-
-        If a service context does exist, its identifiers are still propagated even
-        when ``require_service`` is False.
-
-        Returns:
-            bool: True when the pending movement was registered.
-
-        Raises:
-            ValueError: If phase or distance violates the canonical movement
-                contract.
-        """
-        if phase not in self._METRICS_MOVEMENT_PHASES:
-            raise ValueError("Invalid metrics movement phase: {}".format(phase))
-        if (
-            isinstance(distance_m, bool)
-            or not isinstance(distance_m, (int, float))
-            or not math.isfinite(distance_m)
-            or distance_m < 0
-        ):
-            raise ValueError("distance_m must be a finite non-negative number.")
-
-        context = self.get_service_context()
-        if require_service and context is None:
-            return False
-        if getattr(self.agent, self._METRICS_PENDING_MOVEMENT_ATTR, None) is not None:
-            logger.warning(
-                "Agent[{}]: Refusing to overwrite a pending metrics movement.".format(
-                    self.agent.name
-                )
-            )
-            return False
-
-        details = {
-            "modality": self._metrics_modality(),
-            "transport_id": None,
-            "user_id": None,
-            "service_id": None,
-            "phase": phase,
-            "distance_m": float(distance_m),
-        }
-        if context is not None:
-            details.update(self._service_event_details(context))
-        else:
-            details["transport_id"] = self.agent.bare_jid(self.agent.jid)
-        details.update(extra_details or {})
-
-        pending = {"details": details}
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            pending,
-        )
-        if context is not None:
-            context["pending_movement"] = pending
-        return True
-
-    def complete_pending_movement(self):
-        """
-        Emit the pending movement as canonical ``movement_completed``.
-
-        Returns:
-            bool: True when one pending movement existed and was emitted.
-        """
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-
-        self.agent.events_store.emit(
-            event_type="movement_completed",
-            details=dict(pending["details"]),
-        )
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-    def discard_pending_movement(self):
-        """
-        Discard incomplete planned movement without emitting a movement metric.
-
-        Returns:
-            bool: True when one pending movement existed.
-        """
-        pending = getattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        if pending is None:
-            return False
-        context = self.get_service_context()
-        if context is not None and context.get("pending_movement") is pending:
-            context["pending_movement"] = None
-        setattr(
-            self.agent,
-            self._METRICS_PENDING_MOVEMENT_ATTR,
-            None,
-        )
-        return True
-
-
-    _METRICS_CHARGING_CONTEXT_ATTR = "_metrics_charging_context"
-
-    def get_charging_context(self):
-        """
-        Return the active ElectricTaxi charging-session context.
-
-        Returns:
-            dict | None: Current charging context.
-        """
-        return getattr(
-            self.agent,
-            self._METRICS_CHARGING_CONTEXT_ATTR,
-            None,
-        )
-
-    def create_charging_context(self, station_id, charging_id=None):
-        """
-        Create one independent ElectricTaxi charging-session context.
-
-        Charging sessions use ``charging_id`` rather than the customer
-        ``service_id``. When no identifier is supplied, a new UUID is generated.
-
-        The context binds one ElectricTaxi transport to one charging station and
-        tracks three ordered milestones:
-
-        - arrived;
-        - started;
-        - completed.
-
-        An unfinished charging context is never silently replaced.
-
-        Args:
-            station_id: Charging-station JID.
-            charging_id (str | None): Optional existing charging-session ID.
-
-        Returns:
-            dict | None: Created or reusable charging context.
-        """
-        current = self.get_charging_context()
-        if current is not None:
-            requested_id = str(charging_id) if charging_id is not None else None
-            if (
-                not current.get("completed")
-                and (
-                    requested_id is None
-                    or current.get("charging_id") == requested_id
-                )
-            ):
-                return current
-            logger.warning(
-                "Agent[{}]: Refusing to replace charging context [{}] before "
-                "it is cleared.".format(
-                    self.agent.name,
-                    current.get("charging_id"),
-                )
-            )
-            return None
-        if station_id is None:
-            return None
-        context = {
-            "charging_id": str(charging_id) if charging_id is not None else str(uuid4()),
-            "modality": self.METRICS_MODALITY,
-            "transport_id": self.agent.bare_jid(self.agent.jid),
-            "station_id": self.agent.bare_jid(station_id),
-            "arrived": False,
-            "started": False,
-            "completed": False,
-        }
-        setattr(
-            self.agent,
-            self._METRICS_CHARGING_CONTEXT_ATTR,
-            context,
-        )
-        return context
-
-    def clear_charging_context(self):
-        """
-        Clear a completed charging-session context.
-
-        Unfinished sessions cannot be cleared through this normal completion path.
-
-        Returns:
-            bool: True when no charging context remains.
-        """
-        context = self.get_charging_context()
-        if context is None:
-            return True
-        if not context.get("completed"):
-            logger.warning(
-                "Agent[{}]: Refusing to clear unfinished charging session [{}].".format(
-                    self.agent.name,
-                    context.get("charging_id"),
-                )
-            )
-            return False
-        setattr(
-            self.agent,
-            self._METRICS_CHARGING_CONTEXT_ATTR,
-            None,
-        )
-        return True
-
-    def abandon_charging_context(self):
-        """
-        Abandon an unfinished internal charging context without emitting failure.
-
-        Any charging milestones already emitted remain in the event log and are
-        therefore reconstructed by MobilityStatisticsClass as an ``unfinished``
-        charging session.
-
-        A later charging attempt receives a new ``charging_id``.
-
-        Returns:
-            bool: True after the internal context has been abandoned.
-        """
-        context = self.get_charging_context()
-        if context is None:
-            return True
-        setattr(self.agent, self._METRICS_CHARGING_CONTEXT_ATTR, None)
-        return True
-
-    def _charging_event_details(self, context=None):
-        """
-        Build canonical identifiers shared by charging lifecycle events.
-
-        Args:
-            context (dict | None): Charging-session context.
-
-        Returns:
-            dict | None: Modality, charging ID, transport ID, and station ID.
-        """
-        context = context or self.get_charging_context()
-        if context is None:
-            return None
-        return {
-            "modality": context["modality"],
-            "charging_id": context["charging_id"],
-            "transport_id": context["transport_id"],
-            "station_id": context["station_id"],
-        }
-
-    def charging_message_matches_context(
-        self,
-        content,
-        sender=None
-    ):
-        """
-        Validate that a station message belongs to the active charging session.
-
-        When an XMPP sender is available, its bare JID is authoritative and must
-        match the station stored in the charging context.
-
-        When sender information is unavailable, ``station_id`` in the decoded
-        payload is used as a backward-compatible fallback.
-
-        If neither sender nor payload station identifier is available, the current
-        compatibility behaviour accepts the message.
-
-        Args:
-            content: Decoded station payload.
-            sender: Optional XMPP sender JID.
-
-        Returns:
-            bool: True when station identity is compatible with the active
-            charging context.
-        """
-
-        context = self.get_charging_context()
-
-        if context is None or not isinstance(content, dict):
-            return False
-
-        expected_station = context.get("station_id")
-
-        #
-        # The XMPP sender is the authoritative station identity.
-        #
-        if sender is not None:
-            return (
-                self.agent.bare_jid(sender)
-                == expected_station
-            )
-
-        #
-        # Backward-compatible fallback for messages where
-        # sender is not available to the caller.
-        #
-        station_id = content.get("station_id")
-
-        if station_id is None:
-            return True
-
-        return (
-            self.agent.bare_jid(station_id)
-            == expected_station
-        )
-
-    def charging_arrived(self):
-        """
-        Record physical station arrival and emit ``charging_arrived`` once.
-
-        Returns:
-            bool: True when the arrival milestone was newly emitted.
-        """
-        context = self.get_charging_context()
-        if context is None or context.get("arrived"):
-            return False
-        context["arrived"] = True
-        self.agent.events_store.emit(
-            event_type="charging_arrived",
-            details=self._charging_event_details(context),
-        )
-        return True
-
-    def charging_started(self):
-        """
-        Record charging-service start and emit ``charging_started`` once.
-
-        Charging can start only after ``charging_arrived`` has been recorded.
-
-        Returns:
-            bool: True when the start milestone was newly emitted.
-        """
-        context = self.get_charging_context()
-        if context is None or context.get("started") or not context.get("arrived"):
-            return False
-        context["started"] = True
-        self.agent.events_store.emit(
-            event_type="charging_started",
-            details=self._charging_event_details(context),
-        )
-        return True
-
-    def charging_completed(self):
-        """
-        Record charging completion and emit ``charging_completed`` once.
-
-        Completion is accepted only after ``charging_started``.
-
-        Returns:
-            bool: True when the completion milestone was newly emitted.
-        """
-        context = self.get_charging_context()
-        if context is None or context.get("completed") or not context.get("started"):
-            return False
-        context["completed"] = True
-        self.agent.events_store.emit(
-            event_type="charging_completed",
-            details=self._charging_event_details(context),
-        )
-        return True
-
-
-    _METRICS_PENDING_OFFER_ATTR = "_metrics_pending_offer"
-    _METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR = "_metrics_active_message_context"
-
-    def _validate_metrics_service_request(self, content):
-        """
-        Validate a schema-1.0 ElectricTaxi request before proposing service.
-
-        Required fields are ``service_id``, ``modality``, ``user_id``,
-        ``customer_id``, ``origin``, and ``dest``.
-
-        User and customer identifiers must represent the same bare JID, modality
-        must be ``electric_taxi``, and the initial request must not already contain
-        a transport assignment.
-
-        Returns:
-            bool: True when the request may enter proposal negotiation.
-        """
-        if not isinstance(content, dict):
-            return False
-        for key in (
-            "service_id",
-            "modality",
-            "user_id",
-            "customer_id",
-            "origin",
-            "dest",
-        ):
-            if content.get(key) is None:
-                return False
-        if content.get("modality") != self._metrics_modality():
-            return False
-        if self.agent.bare_jid(content.get("user_id")) != self.agent.bare_jid(
-            content.get("customer_id")
-        ):
-            return False
-        if content.get("transport_id") is not None:
-            return False
-        return True
-
-    def store_pending_offer(self, content):
-        """
-        Store one validated customer request while the Taxi proposal is pending.
-
-        The pending context preserves service correlation and binds this Taxi as
-        the proposed ``transport_id`` without yet creating the active service
-        lifecycle context.
-
-        Args:
-            content (dict): Validated customer request.
-
-        Returns:
-            dict | None: Stored pending-offer context, or None when validation
-            fails.
-        """
-        if not self._validate_metrics_service_request(content):
-            return None
-        pending = {
-            "service_id": str(content["service_id"]),
-            "modality": content["modality"],
-            "user_id": self.agent.bare_jid(content["user_id"]),
-            "customer_id": self.agent.bare_jid(content["customer_id"]),
-            "transport_id": self.agent.bare_jid(self.agent.jid),
-            "origin": content["origin"],
-            "destination": content["dest"],
-        }
-        setattr(self.agent, self._METRICS_PENDING_OFFER_ATTR, pending)
-        return pending
-
-    def get_pending_offer(self):
-        """
-        Return the Taxi proposal currently awaiting customer resolution.
-
-        Returns:
-            dict | None: Pending-offer context.
-        """
-        return getattr(self.agent, self._METRICS_PENDING_OFFER_ATTR, None)
-
-    def clear_pending_offer(self):
-        """
-        Clear the currently stored pending Taxi proposal.
-
-        Returns:
-            bool: True after the pending-offer context has been cleared.
-        """
-        setattr(self.agent, self._METRICS_PENDING_OFFER_ATTR, None)
-        return True
-
-    def pending_offer_message_details(self):
-        """
-        Build canonical identifiers propagated with a Taxi proposal.
-
-        Returns:
-            dict | None: Service, modality, user, and proposed transport
-            identifiers.
-        """
-        pending = self.get_pending_offer()
-        if pending is None:
-            return None
-        return {
-            "service_id": pending["service_id"],
-            "modality": pending["modality"],
-            "user_id": pending["user_id"],
-            "transport_id": pending["transport_id"],
-        }
-
-    def message_matches_pending_offer(self, content):
-        """
-        Validate a customer response against the currently pending Taxi proposal.
-
-        Service, modality, user, transport, and customer identifiers must all
-        match the stored pending context.
-
-        Args:
-            content: Decoded customer response.
-
-        Returns:
-            bool: True when the response resolves the current proposal.
-        """
-        pending = self.get_pending_offer()
-        if pending is None or not isinstance(content, dict):
-            return False
-        for key in ("service_id", "modality", "user_id", "transport_id", "customer_id"):
-            if content.get(key) is None:
-                return False
-        return (
-            str(content["service_id"]) == pending["service_id"]
-            and content["modality"] == pending["modality"]
-            and self.agent.bare_jid(content["user_id"]) == pending["user_id"]
-            and self.agent.bare_jid(content["transport_id"]) == pending["transport_id"]
-            and self.agent.bare_jid(content["customer_id"]) == pending["customer_id"]
-        )
-
-    def activate_pending_offer(self, content):
-        """
-        Promote a matching pending proposal into active message context.
-
-        The pending context is copied into the active context and then removed from
-        pending storage.
-
-        Args:
-            content: Customer response expected to match the pending proposal.
-
-        Returns:
-            dict | None: Newly active message context.
-        """
-        if not self.message_matches_pending_offer(content):
-            return None
-        pending = dict(self.get_pending_offer())
-        setattr(self.agent, self._METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR, pending)
-        self.clear_pending_offer()
-        return pending
-
-    def get_active_message_context(self):
-        """
-        Return canonical message-correlation context for the accepted service.
-
-        Returns:
-            dict | None: Active message context.
-        """
-        return getattr(
-            self.agent,
-            self._METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR,
-            None,
-        )
-
-    def active_service_message_details(self):
-        """
-        Build canonical identifiers for messages belonging to the active service.
-
-        Returns:
-            dict | None: Service, modality, user, and transport identifiers.
-        """
-        active = self.get_active_message_context()
-        if active is None:
-            return None
-        return {
-            "service_id": active["service_id"],
-            "modality": active["modality"],
-            "user_id": active["user_id"],
-            "transport_id": active["transport_id"],
-        }
-
-    def add_active_service_identifiers(self, content=None):
-        """
-        Add active service-correlation identifiers to an outgoing payload.
-
-        When no active message context exists, a copy of the supplied payload is
-        returned unchanged.
-
-        Args:
-            content (dict | None): Existing outgoing payload.
-
-        Returns:
-            dict: Copied payload with active identifiers when available.
-        """
-        details = self.active_service_message_details()
-        if details is None:
-            return dict(content or {})
-        result = dict(content or {})
-        result.update(details)
-        return result
-
-    def message_matches_active_service(self, content):
-        """
-        Validate that a message belongs to the currently accepted Taxi service.
-
-        The message must match service ID, modality, user bare JID, and transport
-        bare JID.
-
-        Args:
-            content: Decoded message payload.
-
-        Returns:
-            bool: True when the message belongs to the active service.
-        """
-        active = self.get_active_message_context()
-        if active is None or not isinstance(content, dict):
-            return False
-        for key in ("service_id", "modality", "user_id", "transport_id"):
-            if content.get(key) is None:
-                return False
-        return (
-            str(content["service_id"]) == active["service_id"]
-            and content["modality"] == active["modality"]
-            and self.agent.bare_jid(content["user_id"]) == active["user_id"]
-            and self.agent.bare_jid(content["transport_id"]) == active["transport_id"]
-        )
-
-    def clear_active_message_context(self):
-        """
-        Clear message-correlation state for the accepted Taxi service.
-
-        Returns:
-            bool: True after the active context has been cleared.
-        """
-        setattr(self.agent, self._METRICS_ACTIVE_MESSAGE_CONTEXT_ATTR, None)
-        return True
 
     async def on_start(self):
         """
@@ -1304,7 +222,9 @@ class ElectricTaxiStrategyBehaviour(State):
         """
         if content is None:
             content = {}
-        content = self.add_active_service_identifiers(content)
+        service = self.agent.get("service")
+        if service is not None:
+            content = dict(content, **service)
         logger.info(
             "Agent[{}]: The agent sent cancel proposal to agent [{}]".format(
                 self.agent.name, agent_id
@@ -1328,7 +248,9 @@ class ElectricTaxiStrategyBehaviour(State):
         """
         if data is None:
             data = {}
-        data = self.add_active_service_identifiers(data)
+        service = self.agent.get("service")
+        if service is not None:
+            data = dict(data, **service)
         msg = Message()
         msg.to = customer_id
         msg.set_metadata("protocol", REQUEST_PROTOCOL)
@@ -1354,7 +276,9 @@ class ElectricTaxiStrategyBehaviour(State):
         )
         if data is None:
             data = {}
-        data = self.add_active_service_identifiers(data)
+        service = self.agent.get("service")
+        if service is not None:
+            data = dict(data, **service)
         reply = Message()
         reply.to = customer_id
         reply.set_metadata("protocol", REQUEST_PROTOCOL)
@@ -1438,26 +362,13 @@ class ElectricTaxiStrategyBehaviour(State):
 
 class ElectricTaxiWaitingState(ElectricTaxiStrategyBehaviour):
     """
-    Idle request-screening state of the standard ElectricTaxi FSM.
+    Wait for customer requests while the ElectricTaxi is available.
 
-    The transport waits for canonical ElectricTaxi service requests.
-
-    A valid REQUEST_PERFORMATIVE is stored as a pending offer. Before sending
-    a proposal, the ElectricTaxi estimates whether its current autonomy is
-    sufficient for travel from its current position to the customer origin and
-    then to the requested destination.
-
-    When autonomy is sufficient, a PROPOSE_PERFORMATIVE is sent and execution
-    advances to ``TRANSPORT_WAITING_FOR_APPROVAL``.
-
-    When autonomy is insufficient, the customer receives a cancellation of the
-    unresolved proposal, the pending offer is cleared, and the FSM enters
-    ``TRANSPORT_NEEDS_CHARGING``. No mobility service context has been created
-    at this point, so no ``service_failed`` event is emitted.
-
-    Missing, invalid, or unsupported messages remain in
-    ``TRANSPORT_WAITING``.
+    A REQUEST_PERFORMATIVE creates the service from the request. With enough
+    autonomy for the whole service the ElectricTaxi proposes it; otherwise it
+    cancels the proposal, forgets the service and goes to charge.
     """
+
     async def on_start(self):
         """
         Enter ElectricTaxi request waiting and mark the operational status as
@@ -1468,16 +379,17 @@ class ElectricTaxiWaitingState(ElectricTaxiStrategyBehaviour):
 
     async def run(self):
         """
-        Validate one ElectricTaxi request and screen it against available autonomy.
+        Receive one customer request and answer it.
 
-        Valid requests are stored as pending offers before autonomy is evaluated.
+        The service identifiers are stored with ``self.agent.set("service", ...)``
+        and sent in the PROPOSE_PERFORMATIVE, so the customer can match the answer
+        to its request.
 
-        Sufficient autonomy sends the normal service proposal and advances to
-        approval waiting. Insufficient autonomy cancels the unresolved proposal,
-        clears pending negotiation state, and enters the charging circuit.
+        Without enough autonomy for the service, the proposal is cancelled with
+        the same identifiers, the service is forgotten and execution enters
+        ``TRANSPORT_NEEDS_CHARGING``.
 
-        No customer-service lifecycle is created until a later valid
-        ACCEPT_PERFORMATIVE.
+        Other or missing messages keep the ElectricTaxi waiting.
         """
         msg = await self.receive(timeout=60)
         if not msg:
@@ -1487,35 +399,35 @@ class ElectricTaxiWaitingState(ElectricTaxiStrategyBehaviour):
         content = json.loads(msg.body)
         performative = msg.get_metadata("performative")
         if performative == REQUEST_PERFORMATIVE:
-            if self.store_pending_offer(content) is None:
-                logger.warning(
-                    "Agent[{}]: Ignoring request without valid schema-1.0 identifiers.".format(
-                        self.agent.name
-                    )
-                )
+            if content.get("service_id") is None:
+                logger.warning("Agent[{}]: Ignoring request without service_id.".format(self.agent.name))
                 self.set_next_state(TRANSPORT_WAITING)
                 return
-
+            service = {
+                "service_id": content["service_id"],
+                "modality": "electric_taxi",
+                "user_id": self.agent.bare_jid(content["customer_id"]),
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+            }
+            self.agent.set("service", service)
 
             if not self.agent.has_enough_autonomy_for_service(
                 content["origin"],
                 content["dest"]
             ):
 
-
                 await self.cancel_proposal(
                     content["customer_id"],
-                    self.pending_offer_message_details(),
+                    dict(self.agent.get("service")),
                 )
-                self.clear_pending_offer()
+                self.agent.set("service", None)
                 self.set_next_state(TRANSPORT_NEEDS_CHARGING)
                 return
             else:
 
-
                 await self.send_proposal(
                     content["customer_id"],
-                    self.pending_offer_message_details(),
+                    dict(self.agent.get("service")),
                 )
                 self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
                 return
@@ -1523,37 +435,33 @@ class ElectricTaxiWaitingState(ElectricTaxiStrategyBehaviour):
             self.set_next_state(TRANSPORT_WAITING)
             return
 
+
 class ElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
     """
-    Discover a charging station and start travel toward it.
+    Choose a charging station and start travelling to it.
 
     Entering the state marks the ElectricTaxi busy so it cannot accept a new
-    customer service while charging is required.
+    customer while charging is required.
 
     When no usable station list is available, station positions are requested
     for the configured charging ``service_type`` and the state retries.
 
-    From the available stations, one nearby station is selected and stored.
-    A new independent charging context is created before physical travel so the
-    same ``charging_id`` can later correlate arrival, charging start, and
-    charging completion.
+    The nearest station is selected and a charging session is created in
+    ``self.agent.get("charging")`` with a new ``charging_id``. The same
+    session is used for arrival, charging start and charging completion.
 
-    Route-based travel to the station is registered as canonical
-    ``phase="auxiliary"`` movement. Physical autonomy is reduced using
-    ChargeableMixin's straight-line distance estimate to the station.
-
-    Successful route planning advances to
-    ``TRANSPORT_MOVING_TO_STATION``.
+    Travel to the station is an auxiliary movement, emitted on arrival.
+    Autonomy is reduced with ChargeableMixin's straight-line estimate to the
+    station.
 
     If the ElectricTaxi is already at the station, a zero-distance auxiliary
-    movement and ``charging_arrived`` are emitted immediately, station access
-    is requested, and execution advances directly to
-    ``TRANSPORT_IN_STATION_PLACE``.
+    ``movement_completed`` and ``charging_arrived`` are emitted, station access
+    is requested, and execution advances to ``TRANSPORT_IN_STATION_PLACE``.
 
-    Route or unexpected setup failure discards any incomplete movement,
-    abandons the current charging attempt, clears station selection, and
-    retries from ``TRANSPORT_NEEDS_CHARGING``.
+    A route or unexpected failure forgets the charging session, clears the
+    station selection and retries from ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_NEEDS_CHARGING
@@ -1561,21 +469,21 @@ class ElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
 
     async def run(self):
         """
-        Resolve one charging station and initiate travel toward it.
+        Resolve one charging station and start travel toward it.
 
-        Missing station candidates keep the FSM in
-        ``TRANSPORT_NEEDS_CHARGING``.
+        Missing station candidates keep the FSM in ``TRANSPORT_NEEDS_CHARGING``.
 
-        Once a station is selected, a charging context is established before
-        movement begins. The OSRM-resolved route distance is stored for canonical
-        movement metrics, while autonomy consumption uses the ChargeableMixin
-        geographic-distance estimate.
+        Once a station is selected, the charging session is created if there is
+        none. Successful route planning enters ``TRANSPORT_MOVING_TO_STATION``.
 
-        Successful travel setup enters ``TRANSPORT_MOVING_TO_STATION``.
-        Immediate physical coincidence with the station records arrival and
-        requests station access directly.
+        Being already at the station emits the zero-distance auxiliary movement and
+        ``charging_arrived`` and requests station access directly.
 
-        Failed route setup abandons this charging attempt and retries station
+        The auxiliary movement carries the identifiers of the service still open
+        (an interrupted return), or ``None`` for ``service_id`` and ``user_id``
+        when there is none.
+
+        Failed route setup forgets the charging session and retries station
         selection.
         """
         if self.agent.get_stations() is None or self.agent.get_number_stations() < 1:
@@ -1620,10 +528,13 @@ class ElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
 
         # A charging_id is independent from service_id. It is created before travel
         # so the same session is used for physical arrival/start/completion.
-        if self.get_charging_context() is None:
-            if self.create_charging_context(station_id) is None:
-                self.set_next_state(TRANSPORT_NEEDS_CHARGING)
-                return
+        if self.agent.get("charging") is None:
+            self.agent.set("charging", {
+                "charging_id": str(uuid4()),
+                "modality": "electric_taxi",
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+                "station_id": self.agent.bare_jid(station_id),
+            })
 
         try:
             await self.go_to_the_station(station_id, station_position)
@@ -1631,21 +542,28 @@ class ElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
                 self.agent.get_position(), station_position
             )
             try:
-                distance, _osrm_duration, _speed_based_duration = await self.agent.move_to(
-                    station_position
-                )
-                if not self.set_pending_movement(
-                    "auxiliary", distance, require_service=False
-                ):
-                    raise RuntimeError("Unable to register charging-station movement.")
+                await self.agent.move_to(station_position)
                 self.agent.decrease_autonomy_km(travel_km)
                 self.agent.status = TRANSPORT_MOVING_TO_STATION
                 self.set_next_state(TRANSPORT_MOVING_TO_STATION)
                 return
             except AlreadyInDestination:
-                self.set_pending_movement("auxiliary", 0, require_service=False)
-                self.complete_pending_movement()
-                self.charging_arrived()
+                service = self.agent.get("service") or {
+                    "service_id": None,
+                    "modality": "electric_taxi",
+                    "user_id": None,
+                    "transport_id": self.agent.bare_jid(self.agent.jid),
+                }
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(service, phase="auxiliary", distance_m=0.0),
+                )
+                # Event: charging_arrived
+                self.agent.events_store.emit(
+                    event_type="charging_arrived",
+                    details=dict(self.agent.get("charging")),
+                )
                 arguments = {
                     "transport_need": self.agent.max_autonomy_km - self.agent.current_autonomy_km
                 }
@@ -1658,38 +576,32 @@ class ElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
                 return
         except PathRequestException:
             logger.error("Agent[{}]: The agent could not get a path to station [{}].".format(self.agent.name, station_id))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         except Exception as e:
             logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
 
+
 class ElectricTaxiMovingToStationState(ElectricTaxiStrategyBehaviour):
     """
-    Monitor physical ElectricTaxi movement toward the selected charging
-    station.
+    Monitor travel to the selected charging station.
 
-    MovableMixin performs the actual movement. This state remains active until
-    the selected station is reached.
+    Physical movement is performed by MovableMixin. On arrival, the auxiliary
+    ``movement_completed`` and ``charging_arrived`` are emitted and station
+    access is requested.
 
-    Confirmed arrival completes the pending auxiliary movement, ensures the
-    charging context exists, emits ``charging_arrived``, and requests access
-    to the charging service. The FSM then enters
-    ``TRANSPORT_IN_STATION_PLACE``.
-
-    Route or unexpected movement failure discards the incomplete movement,
-    abandons the charging attempt, clears station state, and returns to
-    ``TRANSPORT_NEEDS_CHARGING``.
+    A route or unexpected failure forgets the charging session, drops the
+    station and returns to ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         """
         Enter charging-station movement monitoring.
@@ -1699,24 +611,41 @@ class ElectricTaxiMovingToStationState(ElectricTaxiStrategyBehaviour):
 
     async def _arrive_and_request(self):
         """
-        Finalize physical station arrival and request charging-service access.
+        Emit the station arrival and request charging access.
 
-        The pending auxiliary movement is completed first. A charging context is
-        created if necessary, ``charging_arrived`` is emitted exactly once, and a
-        station request is sent containing the ElectricTaxi's remaining charging
-        need.
-
-        Successful setup advances to ``TRANSPORT_IN_STATION_PLACE``.
+        The auxiliary ``movement_completed`` uses the route distance of the trip
+        and the identifiers of the service still open, or ``None`` for
+        ``service_id`` and ``user_id`` when there is none. The charging session is
+        created if there is none, ``charging_arrived`` is emitted, and the station
+        receives a request with the ElectricTaxi's remaining charging need.
 
         Returns:
-            bool: True when the arrival/access sequence was prepared successfully.
+            bool: True once the station access request has been sent.
         """
         station_id = self.agent.get_current_station()
-        self.complete_pending_movement()
-        if self.get_charging_context() is None:
-            if self.create_charging_context(station_id) is None:
-                return False
-        self.charging_arrived()
+        service = self.agent.get("service") or {
+            "service_id": None,
+            "modality": "electric_taxi",
+            "user_id": None,
+            "transport_id": self.agent.bare_jid(self.agent.jid),
+        }
+        # Event: movement_completed
+        self.agent.events_store.emit(
+            event_type="movement_completed",
+            details=dict(service, phase="auxiliary", distance_m=float(self.agent.last_route_distance)),
+        )
+        if self.agent.get("charging") is None:
+            self.agent.set("charging", {
+                "charging_id": str(uuid4()),
+                "modality": "electric_taxi",
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+                "station_id": self.agent.bare_jid(station_id),
+            })
+        # Event: charging_arrived
+        self.agent.events_store.emit(
+            event_type="charging_arrived",
+            details=dict(self.agent.get("charging")),
+        )
         arguments = {
             "transport_need": self.agent.max_autonomy_km - self.agent.current_autonomy_km
         }
@@ -1737,12 +666,8 @@ class ElectricTaxiMovingToStationState(ElectricTaxiStrategyBehaviour):
 
         Arrival delegates to ``_arrive_and_request()``.
 
-        An AlreadyInDestination path guarantees an explicit auxiliary movement,
-        including zero distance when necessary, before the charging-arrival
-        milestone is emitted.
-
-        Route and unexpected failures abandon the current charging attempt and
-        return to station selection.
+        Route and unexpected failures forget the charging session and return to
+        station selection.
         """
         try:
             if not self.agent.is_in_destination():
@@ -1752,47 +677,34 @@ class ElectricTaxiMovingToStationState(ElectricTaxiStrategyBehaviour):
             await self._arrive_and_request()
             return
         except AlreadyInDestination:
-            if not self.complete_pending_movement():
-                self.set_pending_movement("auxiliary", 0, require_service=False)
             await self._arrive_and_request()
             return
         except PathRequestException:
             logger.error("Agent[{}]: The agent could not complete the path to charging station.".format(self.agent.name))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         except Exception as e:
             logger.error("Unexpected charging-route error in [{}]: {}".format(self.agent.name, e))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
 
+
 class ElectricTaxiInStationState(ElectricTaxiStrategyBehaviour):
     """
-    Wait for charging-station admission after physical arrival.
+    Wait for the station's admission answer.
 
-    The ElectricTaxi has already emitted ``charging_arrived`` and requested
-    station service before entering this state.
-
-    A matching ACCEPT_PERFORMATIVE represents admission to the station service
-    queue and advances to ``TRANSPORT_IN_WAITING_LIST``. It does not yet mean
-    that charging has started.
-
-    A matching REFUSE_PERFORMATIVE abandons the internal charging context,
-    clears station selection, and returns to ``TRANSPORT_NEEDS_CHARGING``.
-
-    Any already emitted ``charging_arrived`` milestone remains in the event log
-    and is therefore reconstructed as an unfinished charging session.
-
-    Timeouts, malformed payloads, unrelated messages, and mismatched station
-    identities keep the ElectricTaxi in this state.
+    Only messages from the station of the current charging session are
+    considered. ACCEPT_PERFORMATIVE moves the ElectricTaxi to the waiting list.
+    REFUSE_PERFORMATIVE forgets the charging session without an event, drops
+    the station and returns to ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         """
         Enter charging-station admission waiting.
@@ -1802,32 +714,27 @@ class ElectricTaxiInStationState(ElectricTaxiStrategyBehaviour):
 
     async def run(self):
         """
-        Process charging-station admission or refusal.
+        Resolve the station's admission answer.
 
-        ACCEPT from the station associated with the active charging context moves
-        the ElectricTaxi into the station waiting list.
+        Messages from another station, invalid JSON and other performatives keep
+        the ElectricTaxi in ``TRANSPORT_IN_STATION_PLACE``.
 
-        REFUSE from that station abandons the current charging attempt and retries
-        station discovery.
-
-        Station identity is validated through
-        ``charging_message_matches_context()`` before either transition.
+        Acceptance enters ``TRANSPORT_IN_WAITING_LIST``. Refusal forgets the
+        charging session, drops the station and restarts station selection; the
+        already emitted ``charging_arrived`` remains an unfinished session.
         """
         msg = await self.receive(timeout=60)
         if not msg:
             self.set_next_state(TRANSPORT_IN_STATION_PLACE)
             return
         try:
-            content = json.loads(msg.body)
+            json.loads(msg.body)  # Messages that are not JSON are ignored.
         except (json.JSONDecodeError, TypeError):
             self.set_next_state(TRANSPORT_IN_STATION_PLACE)
             return
         performative = msg.get_metadata("performative")
         if performative == ACCEPT_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 logger.warning("Agent[{}]: Ignoring charging-station ACCEPT with mismatched station.".format(self.agent.name))
                 self.set_next_state(TRANSPORT_IN_STATION_PLACE)
                 return
@@ -1835,47 +742,41 @@ class ElectricTaxiInStationState(ElectricTaxiStrategyBehaviour):
             self.set_next_state(TRANSPORT_IN_WAITING_LIST)
             return
         if performative == REFUSE_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 self.set_next_state(TRANSPORT_IN_STATION_PLACE)
                 return
             # The already-emitted arrival remains an unfinished charging session.
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         self.set_next_state(TRANSPORT_IN_STATION_PLACE)
 
+
 class ElectricTaxiInWaitingListState(ElectricTaxiStrategyBehaviour):
     """
-    Wait in the charging-station queue until service begins.
+    Wait in the station queue until charging starts.
 
-    A matching INFORM_PERFORMATIVE with ``serving`` records
-    ``charging_started`` and advances to ``TRANSPORT_CHARGING``.
-
-    A matching station refusal abandons the current charging attempt, clears
-    station state, and returns to ``TRANSPORT_NEEDS_CHARGING``.
-
-    Timeouts, malformed messages, mismatched stations, and non-serving informs
-    keep the ElectricTaxi in the waiting list.
+    INFORM_PERFORMATIVE with ``serving`` from the session's station emits
+    ``charging_started`` and enters ``TRANSPORT_CHARGING``. A refusal forgets
+    the charging session and returns to ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_IN_WAITING_LIST
 
     async def run(self):
         """
-        Wait for station confirmation that charging service is starting.
+        Resolve one waiting-list message from the charging station.
 
-        Matching ``INFORM_PERFORMATIVE`` with a truthy ``serving`` field must
-        successfully emit ``charging_started`` before the FSM may enter
-        ``TRANSPORT_CHARGING``.
+        Messages from another station, invalid JSON and unrelated messages keep the
+        ElectricTaxi in ``TRANSPORT_IN_WAITING_LIST``.
 
-        A matching refusal abandons the unfinished charging session and starts a
-        new station-selection attempt.
+        ``serving`` emits ``charging_started`` and enters ``TRANSPORT_CHARGING``.
+        A refusal forgets the charging session, drops the station and returns to
+        ``TRANSPORT_NEEDS_CHARGING``.
         """
         msg = await self.receive(timeout=5)
         if not msg:
@@ -1888,69 +789,55 @@ class ElectricTaxiInWaitingListState(ElectricTaxiStrategyBehaviour):
             return
         performative = msg.get_metadata("performative")
         if performative == INFORM_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 self.set_next_state(TRANSPORT_IN_WAITING_LIST)
                 return
             if content.get("serving"):
-                if not self.charging_started():
-                    logger.warning("Agent[{}]: Charging start milestone could not be emitted.".format(self.agent.name))
-                    self.set_next_state(TRANSPORT_IN_WAITING_LIST)
-                    return
+                # Event: charging_started
+                self.agent.events_store.emit(
+                    event_type="charging_started",
+                    details=dict(self.agent.get("charging")),
+                )
                 self.agent.status = TRANSPORT_CHARGING
                 self.set_next_state(TRANSPORT_CHARGING)
                 return
         elif performative == REFUSE_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 self.set_next_state(TRANSPORT_IN_WAITING_LIST)
                 return
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         self.set_next_state(TRANSPORT_IN_WAITING_LIST)
 
+
 class ElectricTaxiChargingState(ElectricTaxiStrategyBehaviour):
     """
-    Wait for completion of the active ElectricTaxi charging service.
+    Wait until the station reports that charging has finished.
 
-    A charging session completes only when the active station sends
-    REQUEST_PROTOCOL / INFORM_PERFORMATIVE with a truthy ``charged`` field.
-
-    The station identity must match the current charging context and
-    ``charging_completed`` must be emitted successfully before operational
-    cleanup occurs.
-
-    Successful completion restores autonomy to its configured maximum, clears
-    station state, and removes the completed charging context.
-
-    If a Taxi return position was preserved before charging, the ElectricTaxi
-    remains busy and resumes ``TRANSPORT_WAITING_FOR_RETURN``. Otherwise it
-    becomes available and returns to ``TRANSPORT_WAITING``.
-
-    Other messages and timeouts keep the vehicle in
-    ``TRANSPORT_CHARGING``.
+    INFORM_PERFORMATIVE with ``charged`` from the session's station emits
+    ``charging_completed``, restores full autonomy, drops the station and
+    forgets the charging session. The ElectricTaxi then resumes a pending
+    return or becomes available.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_CHARGING
 
     async def run(self):
         """
-        Process completion of the active charging session.
+        Resolve the station's charging-completion message.
 
-        Valid station completion first emits ``charging_completed``. Full autonomy
-        is then restored, station state is cleared, and the completed charging
-        context is removed.
+        Messages from another station, invalid JSON and unrelated messages keep the
+        ElectricTaxi in ``TRANSPORT_CHARGING``.
 
-        A preserved return position resumes the interrupted Taxi return lifecycle;
-        otherwise the ElectricTaxi becomes available for new customer requests.
+        On ``charged``, ``charging_completed`` is emitted, autonomy is restored,
+        the station is dropped and the charging session is forgotten. With a
+        pending return position execution enters ``TRANSPORT_WAITING_FOR_RETURN``;
+        otherwise the ElectricTaxi becomes available in ``TRANSPORT_WAITING``.
         """
         msg = await self.receive(timeout=60)
         if not msg:
@@ -1964,18 +851,17 @@ class ElectricTaxiChargingState(ElectricTaxiStrategyBehaviour):
         protocol = msg.get_metadata("protocol")
         performative = msg.get_metadata("performative")
         if protocol == REQUEST_PROTOCOL and performative == INFORM_PERFORMATIVE and content.get("charged"):
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 self.set_next_state(TRANSPORT_CHARGING)
                 return
-            if not self.charging_completed():
-                self.set_next_state(TRANSPORT_CHARGING)
-                return
+            # Event: charging_completed
+            self.agent.events_store.emit(
+                event_type="charging_completed",
+                details=dict(self.agent.get("charging")),
+            )
             self.agent.increase_full_autonomy_km()
             await self.drop_station()
-            self.clear_charging_context()
+            self.agent.set("charging", None)
             if self.agent.has_return_position():
                 logger.info("Agent[{}]: Charging completed. Continuing pending return to {}.".format(self.agent.name, self.agent.get_return_position()))
                 self.agent.status = TRANSPORT_WAITING_FOR_RETURN
@@ -1988,25 +874,23 @@ class ElectricTaxiChargingState(ElectricTaxiStrategyBehaviour):
             return
         self.set_next_state(TRANSPORT_CHARGING)
 
+
 class ElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
     """
-    Resolve the customer response to a pending ElectricTaxi proposal.
+    Resolve the customer response to an ElectricTaxi proposal.
 
-    A matching ACCEPT_PERFORMATIVE promotes the pending offer to active
-    message context and recalculates the complete estimated service distance
-    from the ElectricTaxi's current position to pickup and then destination.
+    Only answers about the proposed service are considered.
 
-    If autonomy is no longer sufficient, the accepted proposal is cancelled,
-    active message correlation is cleared, and the ElectricTaxi enters the
-    charging circuit without creating a canonical mobility-service lifecycle.
+    On ACCEPT_PERFORMATIVE the complete service distance is checked against the
+    remaining autonomy. Without enough autonomy the proposal is cancelled, the
+    service is forgotten and the ElectricTaxi goes to charge.
 
-    With sufficient autonomy, the state creates the transport-side service
-    context, emits ``service_assigned``, binds the customer, starts approach
-    movement, and reserves autonomy for the complete estimated customer trip.
+    With enough autonomy the ElectricTaxi emits ``service_assigned``, binds the
+    customer, informs it and starts the approach movement.
 
-    A matching REFUSE_PERFORMATIVE clears the pending proposal and returns to
-    normal waiting.
+    A refusal forgets the proposed service and returns to waiting.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_WAITING_FOR_APPROVAL
@@ -2015,29 +899,22 @@ class ElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
         """
         Process acceptance or refusal of the current ElectricTaxi proposal.
 
-        Valid acceptance first recalculates the full estimated customer-service
-        distance. Insufficient autonomy cancels the unresolved service and enters
-        ``TRANSPORT_NEEDS_CHARGING`` without emitting ``service_assigned`` or
-        ``service_failed``.
+        On acceptance with enough autonomy the state:
 
-        When autonomy is sufficient:
+        1. emits ``service_assigned``;
+        2. binds the customer and marks the ElectricTaxi busy;
+        3. informs the customer that approach movement is starting;
+        4. requests a route to the customer origin and reduces autonomy.
 
-        1. the canonical service context is created;
-        2. ``service_assigned`` is emitted;
-        3. the customer is bound to the ElectricTaxi;
-        4. approach movement to the customer is requested;
-        5. the complete estimated trip autonomy is deducted;
-        6. the route is registered as pending ``phase="approach"`` movement.
+        The approach ``movement_completed`` is emitted on arrival, in
+        ``ElectricTaxiMovingToCustomerState``. Already being at the pickup emits a
+        zero-distance approach movement and enters ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
 
-        Successful setup advances to ``TRANSPORT_MOVING_TO_CUSTOMER``.
+        Route failure or an unexpected error emits ``service_failed``, cancels the
+        customer interaction, forgets the service and returns to waiting.
 
-        If the ElectricTaxi is already at pickup, the same complete trip autonomy
-        is deducted, an explicit zero-distance approach movement is emitted, and
-        execution advances directly to ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
-
-        Approach-route or unexpected setup failure terminates the canonical
-        service as failed and restores normal waiting according to the existing
-        recovery path.
+        Invalid JSON, answers about another service and other performatives keep
+        the ElectricTaxi waiting for the answer.
         """
         msg = await self.receive(timeout=60)
         if not msg:
@@ -2050,11 +927,10 @@ class ElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
             return
         performative = msg.get_metadata("performative")
         if performative == ACCEPT_PERFORMATIVE:
-            if not self.message_matches_pending_offer(content):
+            if content.get("service_id") != self.agent.get("service")["service_id"]:
                 logger.warning("Agent[{}]: Ignoring stale or mismatched acceptance.".format(self.agent.name))
                 self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
                 return
-            active = self.activate_pending_offer(content)
             customer_id = content["customer_id"]
 
             travel_km = self.agent.calculate_service_km(
@@ -2064,33 +940,24 @@ class ElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
 
             if not self.agent.has_enough_autonomy_km(travel_km):
                 await self.cancel_proposal(customer_id)
-                self.clear_active_message_context()
+                self.agent.set("service", None)
                 self.agent.set_busy()
                 self.set_next_state(TRANSPORT_NEEDS_CHARGING)
                 return
             try:
-                context = self.create_service_context(
-                    service_id=active["service_id"], user_id=active["user_id"],
-                    transport_id=active["transport_id"], origin=active["origin"],
-                    destination=active["destination"], emit_requested=False,
+                # Event: service_assigned
+                self.agent.events_store.emit(
+                    event_type="service_assigned",
+                    details=dict(self.agent.get("service")),
                 )
-                if context is None or not self.assign_service(self.agent.jid):
-                    raise RuntimeError("Unable to establish Electric Taxi metrics service context.")
                 self.agent.add_assigned_customer(
                     customer_id=customer_id, origin=content["origin"], dest=content["dest"]
                 )
                 self.agent.set_busy()
                 await self.inform_customer(customer_id=customer_id, status=TRANSPORT_MOVING_TO_CUSTOMER)
-                distance, _osrm_duration, _speed_based_duration = (
-                    await self.agent.move_to(content["origin"])
-                )
+                await self.agent.move_to(content["origin"])
 
                 self.agent.decrease_autonomy_km(travel_km)
-
-                if not self.set_pending_movement("approach", distance):
-                    raise RuntimeError(
-                        "Unable to register Electric Taxi approach movement."
-                    )
 
                 self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
                 self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
@@ -2098,8 +965,11 @@ class ElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
             except AlreadyInDestination:
                 self.agent.decrease_autonomy_km(travel_km)
 
-                self.set_pending_movement("approach", 0)
-                self.complete_pending_movement()
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(self.agent.get("service"), phase="approach", distance_m=0.0),
+                )
 
                 await self.inform_customer(
                     customer_id=customer_id,
@@ -2110,104 +980,156 @@ class ElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
                 self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
                 return
             except PathRequestException:
-                self.fail_service("approach_route_failed")
-                self.discard_pending_movement()
-                await self.cancel_proposal(customer_id, {"terminal_status":"failed","failure_reason":"approach_route_failed"})
-                self.clear_service_context(); self.clear_active_message_context()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="approach_route_failed"),
+                )
+                await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_route_failed"})
+                self.agent.set("service", None)
                 if self.agent.get("assigned_customer"):
                     self.agent.remove_assigned_customer()
-                self.agent.status = TRANSPORT_WAITING; self.agent.set_available()
-                self.set_next_state(TRANSPORT_WAITING); return
+                self.agent.status = TRANSPORT_WAITING
+                self.agent.set_available()
+                self.set_next_state(TRANSPORT_WAITING)
+                return
             except Exception as e:
                 logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
-                self.fail_service("approach_unexpected_error")
-                self.discard_pending_movement()
-                await self.cancel_proposal(customer_id, {"terminal_status":"failed","failure_reason":"approach_unexpected_error"})
-                self.clear_service_context(); self.clear_active_message_context()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="approach_unexpected_error"),
+                )
+                await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_unexpected_error"})
+                self.agent.set("service", None)
                 if self.agent.get("assigned_customer"):
                     self.agent.remove_assigned_customer()
-                self.agent.status = TRANSPORT_WAITING; self.agent.set_available()
-                self.set_next_state(TRANSPORT_WAITING); return
+                self.agent.status = TRANSPORT_WAITING
+                self.agent.set_available()
+                self.set_next_state(TRANSPORT_WAITING)
+                return
         elif performative == REFUSE_PERFORMATIVE:
-            if not self.message_matches_pending_offer(content):
-                self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL); return
-            self.clear_pending_offer(); self.agent.set_available()
-            self.set_next_state(TRANSPORT_WAITING); return
+            if content.get("service_id") != self.agent.get("service")["service_id"]:
+                self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
+                return
+            self.agent.set("service", None)
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
+
 
 class ElectricTaxiMovingToCustomerState(ElectricTaxiStrategyBehaviour):
     """
-    Monitor ElectricTaxi approach movement toward the assigned customer.
+    Monitor the approach movement toward the assigned customer.
 
-    MovableMixin performs physical movement while this state observes arrival
-    and customer cancellation.
+    Physical movement is performed by MovableMixin. A REFUSE_PERFORMATIVE about
+    the current service cancels before pickup: ``service_failed`` is emitted,
+    the customer assignment is removed and the ElectricTaxi returns to waiting.
 
-    Matching customer refusal before pickup emits ``service_failed`` with
-    ``customer_cancelled_before_pickup``, discards the incomplete approach
-    movement, clears service and assignment state, and restores availability.
-
-    Confirmed arrival emits the pending ``phase="approach"``
-    ``movement_completed`` event and informs the customer that the
-    ElectricTaxi is at the pickup location.
+    On arrival the approach ``movement_completed`` is emitted with the route
+    distance and the customer is informed that the ElectricTaxi is at the
+    pickup location.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
+        await super().on_start()
+        self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
 
     async def run(self):
         """
-        Monitor approach movement until pickup arrival or cancellation.
+        Check arrival at the customer origin and react to cancellation.
 
-        While movement remains incomplete, the state briefly waits for customer
-        messages and otherwise remains in ``TRANSPORT_MOVING_TO_CUSTOMER``.
+        While the ElectricTaxi has not arrived, messages are received with a short
+        timeout. A refusal about the current service emits ``service_failed`` with
+        ``customer_cancelled_before_pickup``.
 
-        Matching refusal fails the service and discards the pending approach
-        movement.
-
-        Physical arrival completes that movement, informs the customer with
-        ``TRANSPORT_IN_CUSTOMER_PLACE``, and advances to
+        Arrival emits the approach ``movement_completed``, informs the customer with
+        ``TRANSPORT_IN_CUSTOMER_PLACE`` and advances to
         ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
 
-        Existing route and unexpected-error recovery terminates the active service
-        and returns the ElectricTaxi to normal waiting.
+        Route and unexpected-error recovery returns the ElectricTaxi to waiting.
         """
         customers = self.get("assigned_customer")
         if not customers:
-            self.discard_pending_movement(); self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         customer_id = next(iter(customers.items()))[0]
         try:
             if not self.agent.is_in_destination():
                 msg = await self.receive(timeout=2)
                 if msg and msg.get_metadata("performative") == REFUSE_PERFORMATIVE:
-                    try: content=json.loads(msg.body)
-                    except (json.JSONDecodeError,TypeError):
-                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER); return
-                    if not self.message_matches_active_service(content):
-                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER); return
-                    self.fail_service("customer_cancelled_before_pickup")
-                    self.discard_pending_movement()
-                    await self.cancel_proposal(customer_id,{"terminal_status":"failed","failure_reason":"customer_cancelled_before_pickup"})
-                    self.clear_service_context(); self.clear_active_message_context(); self.agent.remove_assigned_customer()
-                    self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-                self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER); return
-            self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=TRANSPORT_IN_CUSTOMER_PLACE)
-            self.agent.status=TRANSPORT_ARRIVED_AT_CUSTOMER; self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
+                    try:
+                        content = json.loads(msg.body)
+                    except (json.JSONDecodeError, TypeError):
+                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
+                        return
+                    if content.get("service_id") != self.agent.get("service")["service_id"]:
+                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
+                        return
+                    # Event: service_failed
+                    self.agent.events_store.emit(
+                        event_type="service_failed",
+                        details=dict(self.agent.get("service"), failure_reason="customer_cancelled_before_pickup"),
+                    )
+                    await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "customer_cancelled_before_pickup"})
+                    self.agent.set("service", None)
+                    self.agent.remove_assigned_customer()
+                    self.agent.status = TRANSPORT_WAITING
+                    self.agent.set_available()
+                    self.set_next_state(TRANSPORT_WAITING)
+                    return
+                self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
+                return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="approach", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE)
+            self.agent.status = TRANSPORT_ARRIVED_AT_CUSTOMER
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
         except AlreadyInDestination:
-            if not self.complete_pending_movement():
-                self.set_pending_movement("approach",0); self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=TRANSPORT_IN_CUSTOMER_PLACE)
-            self.agent.status=TRANSPORT_ARRIVED_AT_CUSTOMER; self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="approach", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE)
+            self.agent.status = TRANSPORT_ARRIVED_AT_CUSTOMER
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
         except PathRequestException:
-            self.fail_service("approach_route_failed"); self.discard_pending_movement()
-            await self.cancel_proposal(customer_id,{"terminal_status":"failed","failure_reason":"approach_route_failed"})
-            self.clear_service_context(); self.clear_active_message_context(); self.agent.remove_assigned_customer()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="approach_route_failed"),
+            )
+            await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_route_failed"})
+            self.agent.set("service", None)
+            self.agent.remove_assigned_customer()
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         except Exception as e:
-            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name,e))
-            self.fail_service("approach_unexpected_error"); self.discard_pending_movement()
-            await self.cancel_proposal(customer_id,{"terminal_status":"failed","failure_reason":"approach_unexpected_error"})
-            self.clear_service_context(); self.clear_active_message_context(); self.agent.remove_assigned_customer()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="approach_unexpected_error"),
+            )
+            await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_unexpected_error"})
+            self.agent.set("service", None)
+            self.agent.remove_assigned_customer()
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+
 
 class ElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
     """
@@ -2224,8 +1146,10 @@ class ElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
     A matching cancellation fails the service at pickup and restores normal
     ElectricTaxi availability.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_ARRIVED_AT_CUSTOMER
+        await super().on_start()
+        self.agent.status = TRANSPORT_ARRIVED_AT_CUSTOMER
 
     async def run(self):
         """
@@ -2234,29 +1158,38 @@ class ElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
         CUSTOMER_IN_TRANSPORT moves the customer into onboard state and emits
         ``service_started`` before destination route resolution.
 
-        Successful route planning registers pending ``phase="service"`` movement
-        and advances to ``TRANSPORT_MOVING_TO_DESTINATION``.
+        Successful route planning advances to ``TRANSPORT_MOVING_TO_DESTINATION``;
+        the service ``movement_completed`` is emitted on arrival.
 
-        If pickup and destination already coincide, an explicit zero-distance
-        service movement is emitted and the FSM advances directly to
+        If pickup and destination already coincide, a zero-distance service
+        movement is emitted and the FSM advances directly to
         ``TRANSPORT_ARRIVED_AT_DESTINATION``.
 
         A destination PathRequestException restores the straight-line
         ``service_km`` reserved for the unexecuted destination leg, emits
-        ``service_failed``, clears the active lifecycle, and returns to waiting.
+        ``service_failed``, forgets the service, and returns to waiting.
 
         Other unexpected service-setup failures follow the existing failure path.
         """
-        msg=await self.receive(timeout=60)
-        if not msg: self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
-        try: content=json.loads(msg.body)
-        except (json.JSONDecodeError,TypeError): self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
-        performative=msg.get_metadata("performative")
-        if performative in (INFORM_PERFORMATIVE,CANCEL_PERFORMATIVE) and not self.message_matches_active_service(content):
-            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
-        if performative==INFORM_PERFORMATIVE and content.get("status")==CUSTOMER_IN_TRANSPORT:
-            customers=self.get("assigned_customer")
-            if not customers: self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
+        msg = await self.receive(timeout=60)
+        if not msg:
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
+        try:
+            content = json.loads(msg.body)
+        except (json.JSONDecodeError, TypeError):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
+        performative = msg.get_metadata("performative")
+        if (performative in (INFORM_PERFORMATIVE, CANCEL_PERFORMATIVE)
+                and content.get("service_id") != self.agent.get("service")["service_id"]):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
+        if performative == INFORM_PERFORMATIVE and content.get("status") == CUSTOMER_IN_TRANSPORT:
+            customers = self.get("assigned_customer")
+            if not customers:
+                self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+                return
             customer_id = next(iter(customers.items()))[0]
             dest = next(iter(customers.items()))[1]["destination"]
 
@@ -2269,32 +1202,29 @@ class ElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                 self.agent.add_customer_in_transport(
                     customer_id=customer_id,
                     dest=dest,
-                    service_id=self.get_service_context()["service_id"],
+                    service_id=self.agent.get("service")["service_id"],
                 )
 
-                if not self.start_service(self.agent.jid):
-                    raise RuntimeError(
-                        "Unable to emit Electric Taxi service start."
-                    )
+                # Event: service_started
+                self.agent.events_store.emit(
+                    event_type="service_started",
+                    details=dict(self.agent.get("service")),
+                )
 
                 self.agent.remove_assigned_customer()
 
-                distance, _osrm_duration, _speed_based_duration = (
-                    await self.agent.move_to(dest)
-                )
-
-                if not self.set_pending_movement("service", distance):
-                    raise RuntimeError(
-                        "Unable to register Electric Taxi service movement."
-                    )
+                await self.agent.move_to(dest)
 
                 self.agent.status = TRANSPORT_MOVING_TO_DESTINATION
                 self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION)
                 return
 
             except AlreadyInDestination:
-                self.set_pending_movement("service", 0)
-                self.complete_pending_movement()
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(self.agent.get("service"), phase="service", distance_m=0.0),
+                )
 
                 await self.inform_customer(
                     customer_id=customer_id,
@@ -2310,8 +1240,11 @@ class ElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                 # autonomy that had been reserved for that unexecuted leg.
                 self.agent.increase_autonomy_km(service_km)
 
-                self.fail_service("service_route_failed")
-                self.discard_pending_movement()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="service_route_failed"),
+                )
 
                 await self.cancel_customer(
                     customer_id,
@@ -2321,8 +1254,7 @@ class ElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                     },
                 )
 
-                self.clear_service_context()
-                self.clear_active_message_context()
+                self.agent.set("service", None)
 
                 if customer_id in self.agent.get("current_customer"):
                     self.agent.remove_customer_in_transport(customer_id)
@@ -2332,252 +1264,341 @@ class ElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                 self.set_next_state(TRANSPORT_WAITING)
                 return
             except Exception as e:
-                logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name,e))
-                self.fail_service("service_unexpected_error"); self.discard_pending_movement()
-                await self.cancel_customer(customer_id,{"terminal_status":"failed","failure_reason":"service_unexpected_error"})
-                self.clear_service_context(); self.clear_active_message_context()
-                if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-                self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-        elif performative==CANCEL_PERFORMATIVE:
-            self.fail_service("customer_cancelled_at_pickup"); self.discard_pending_movement()
-            self.clear_service_context(); self.clear_active_message_context()
-            if self.agent.get("assigned_customer"): self.agent.remove_assigned_customer()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+                logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="service_unexpected_error"),
+                )
+                await self.cancel_customer(customer_id, {"terminal_status": "failed", "failure_reason": "service_unexpected_error"})
+                self.agent.set("service", None)
+                if customer_id in self.agent.get("current_customer"):
+                    self.agent.remove_customer_in_transport(customer_id)
+                self.agent.status = TRANSPORT_WAITING
+                self.agent.set_available()
+                self.set_next_state(TRANSPORT_WAITING)
+                return
+        elif performative == CANCEL_PERFORMATIVE:
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="customer_cancelled_at_pickup"),
+            )
+            self.agent.set("service", None)
+            if self.agent.get("assigned_customer"):
+                self.agent.remove_assigned_customer()
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+
 
 class ElectricTaxiMovingToCustomerDestState(ElectricTaxiStrategyBehaviour):
     """
-    Monitor active ElectricTaxi passenger movement to destination.
+    Monitor passenger transport toward the service destination.
 
-    Physical movement is performed by MovableMixin. This state waits for
-    destination completion while preserving the already reserved autonomy
-    accounting for the service.
-
-    Confirmed arrival emits the pending ``phase="service"``
-    ``movement_completed`` event and informs the customer with
-    ``CUSTOMER_IN_DEST``.
-
-    The FSM then enters ``TRANSPORT_ARRIVED_AT_DESTINATION`` and waits for
-    explicit customer-side lifecycle completion.
+    Physical movement is performed by MovableMixin. On arrival the service
+    ``movement_completed`` is emitted with the route distance and the customer
+    is informed with ``CUSTOMER_IN_DEST``. Route and unexpected failures emit
+    ``service_failed`` and return to waiting.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_MOVING_TO_DESTINATION
+        await super().on_start()
+        self.agent.status = TRANSPORT_MOVING_TO_DESTINATION
 
     async def run(self):
         """
-        Monitor customer-service movement until destination or failure.
+        Check arrival at the service destination.
 
-        Incomplete physical movement keeps the state active after a one-second
-        asynchronous wait.
+        Without a current customer the ElectricTaxi returns to waiting. Arrival
+        emits the service ``movement_completed``, informs the customer and enters
+        ``TRANSPORT_ARRIVED_AT_DESTINATION``.
 
-        Arrival completes the pending service movement and informs the customer
-        that the destination has been reached.
-
-        Route or unexpected movement failures terminate the canonical service,
-        clear onboard customer state, restore availability according to the
-        existing recovery path, and return to ``TRANSPORT_WAITING``.
-
-        AlreadyInDestination completes an existing pending movement or emits an
-        explicit zero-distance service movement.
+        Route failure or an unexpected error emits ``service_failed``, cancels the
+        customer, forgets the service and returns to waiting.
         """
-        customers=self.get("current_customer")
-        if not customers: self.discard_pending_movement(); self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-        customer_id=next(iter(customers.items()))[0]
+        customers = self.get("current_customer")
+        if not customers:
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+        customer_id = next(iter(customers.items()))[0]
         try:
             if not self.agent.is_in_destination():
-                await self.agent.sleep(1); self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION); return
-            self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=CUSTOMER_IN_DEST)
-            self.agent.status=TRANSPORT_ARRIVED_AT_DESTINATION; self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
+                await self.agent.sleep(1)
+                self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION)
+                return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="service", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=CUSTOMER_IN_DEST)
+            self.agent.status = TRANSPORT_ARRIVED_AT_DESTINATION
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
         except AlreadyInDestination:
-            if not self.complete_pending_movement(): self.set_pending_movement("service",0); self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=CUSTOMER_IN_DEST)
-            self.agent.status=TRANSPORT_ARRIVED_AT_DESTINATION; self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="service", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=CUSTOMER_IN_DEST)
+            self.agent.status = TRANSPORT_ARRIVED_AT_DESTINATION
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
         except PathRequestException:
-            self.fail_service("service_route_failed"); self.discard_pending_movement()
-            await self.cancel_customer(customer_id,{"terminal_status":"failed","failure_reason":"service_route_failed"})
-            self.clear_service_context(); self.clear_active_message_context()
-            if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="service_route_failed"),
+            )
+            await self.cancel_customer(customer_id, {"terminal_status": "failed", "failure_reason": "service_route_failed"})
+            self.agent.set("service", None)
+            if customer_id in self.agent.get("current_customer"):
+                self.agent.remove_customer_in_transport(customer_id)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         except Exception as e:
-            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name,e))
-            self.fail_service("service_unexpected_error"); self.discard_pending_movement()
-            await self.cancel_customer(customer_id,{"terminal_status":"failed","failure_reason":"service_unexpected_error"})
-            self.clear_service_context(); self.clear_active_message_context()
-            if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="service_unexpected_error"),
+            )
+            await self.cancel_customer(customer_id, {"terminal_status": "failed", "failure_reason": "service_unexpected_error"})
+            self.agent.set("service", None)
+            if customer_id in self.agent.get("current_customer"):
+                self.agent.remove_customer_in_transport(customer_id)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+
 
 class ElectricTaxiArrivedAtCustomerDestState(ElectricTaxiStrategyBehaviour):
     """
-    Wait for explicit customer confirmation after physical destination arrival.
+    Wait for the customer's confirmation at the destination.
 
-    Physical arrival alone does not emit ``service_completed``. The customer
-    side owns canonical completion.
+    The customer emits ``service_completed``. When it confirms
+    ``CUSTOMER_IN_DEST``, the ElectricTaxi removes the onboard customer,
+    increments its completed assignments and enters the return phase, keeping
+    ``service`` until the return movement is emitted.
 
-    Matching INFORM_PERFORMATIVE with ``CUSTOMER_IN_DEST`` mirrors the
-    already-completed lifecycle locally, removes the onboard customer,
-    increments completed assignments, and keeps the ElectricTaxi busy while it
-    enters the Taxi return phase.
-
-    A matching terminal cancellation instead emits ``service_failed``, clears
-    the service context, restores availability, and returns directly to
-    ``TRANSPORT_WAITING``.
+    A cancellation about the current service emits ``service_failed`` and
+    returns to waiting.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_ARRIVED_AT_DESTINATION
+        await super().on_start()
+        self.agent.status = TRANSPORT_ARRIVED_AT_DESTINATION
 
     async def run(self):
         """
-        Resolve the customer-side terminal service message.
+        Resolve the customer's terminal message.
 
-        CUSTOMER_IN_DEST mirrors successful customer-owned completion through
-        ``mark_service_completed()`` without emitting a duplicate
-        ``service_completed`` event.
+        INFORM_PERFORMATIVE with ``CUSTOMER_IN_DEST`` emits nothing: the customer
+        already emitted ``service_completed``. The ElectricTaxi stays busy and
+        enters ``TRANSPORT_WAITING_FOR_RETURN``.
 
-        The onboard customer and active message context are cleared, completed
-        assignments are incremented, and the ElectricTaxi remains busy while
-        entering ``TRANSPORT_WAITING_FOR_RETURN``.
+        A cancellation emits ``service_failed`` with
+        ``customer_cancelled_at_destination``, forgets the service and returns to
+        ``TRANSPORT_WAITING``.
 
-        Matching cancellation emits ``service_failed`` with
-        ``customer_cancelled_at_destination`` and performs terminal cleanup.
+        Invalid JSON and messages about another service keep the ElectricTaxi in
+        ``TRANSPORT_ARRIVED_AT_DESTINATION``.
         """
-        customers=self.get("current_customer")
-        if not customers: self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
-        customer_id=next(iter(customers.items()))[0]
-        msg=await self.receive(timeout=60)
-        if not msg: self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
-        try: content=json.loads(msg.body)
-        except (json.JSONDecodeError,TypeError): self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
-        performative=msg.get_metadata("performative")
-        if performative in (INFORM_PERFORMATIVE,CANCEL_PERFORMATIVE) and not self.message_matches_active_service(content):
-            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
-        if performative==INFORM_PERFORMATIVE and content.get("status")==CUSTOMER_IN_DEST:
-            if not self.mark_service_completed(): logger.warning("Agent[{}]: Could not mirror completed Electric Taxi service.".format(self.agent.name))
-            self.agent.remove_customer_in_transport(customer_id); self.clear_active_message_context(); self.agent.increment_completed_assignments()
-            self.agent.status=TRANSPORT_WAITING_FOR_RETURN; self.agent.set_busy(); self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
-        if performative==CANCEL_PERFORMATIVE:
-            self.fail_service("customer_cancelled_at_destination"); self.discard_pending_movement(); self.clear_service_context(); self.clear_active_message_context()
-            if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+        customers = self.get("current_customer")
+        if not customers:
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
+        customer_id = next(iter(customers.items()))[0]
+        msg = await self.receive(timeout=60)
+        if not msg:
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
+        try:
+            content = json.loads(msg.body)
+        except (json.JSONDecodeError, TypeError):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
+        performative = msg.get_metadata("performative")
+        if (performative in (INFORM_PERFORMATIVE, CANCEL_PERFORMATIVE)
+                and content.get("service_id") != self.agent.get("service")["service_id"]):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
+        if performative == INFORM_PERFORMATIVE and content.get("status") == CUSTOMER_IN_DEST:
+            self.agent.remove_customer_in_transport(customer_id)
+            self.agent.increment_completed_assignments()
+            self.agent.status = TRANSPORT_WAITING_FOR_RETURN
+            self.agent.set_busy()
+            self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+            return
+        if performative == CANCEL_PERFORMATIVE:
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="customer_cancelled_at_destination"),
+            )
+            self.agent.set("service", None)
+            if customer_id in self.agent.get("current_customer"):
+                self.agent.remove_customer_in_transport(customer_id)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+
 
 class ElectricTaxiWaitingForReturnState(ElectricTaxiStrategyBehaviour):
     """
-    Resolve and execute the post-service ElectricTaxi return operation.
+    Obtain a return point and start the return movement.
 
-    The completed customer service context is retained while this state is
-    active and the ElectricTaxi remains unavailable for new assignments.
+    The return belongs to the last service: ``service`` is kept until the
+    auxiliary ``movement_completed`` of the return is emitted, as in fbb4fcf.
 
-    If no return position is stored, the registered FleetManager is queried
-    using ``request_type="taxi_return"``.
-
-    Once a return point is known, the ElectricTaxi calculates the straight-line
-    autonomy required to reach it.
-
-    Sufficient autonomy starts route-based return movement and registers
-    pending ``phase="auxiliary"`` movement.
-
-    Insufficient autonomy preserves the return point, keeps the ElectricTaxi
-    busy, and enters ``TRANSPORT_NEEDS_CHARGING``. After successful charging,
-    the charging FSM returns here to continue the same return operation.
-
-    Reaching an already-current return point emits zero-distance auxiliary
-    movement, clears the retained completed service context, removes the return
-    point, restores availability, and returns to normal waiting.
+    Without enough autonomy for the return the ElectricTaxi goes to charge with
+    the service still open, and comes back to this state after charging.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_WAITING_FOR_RETURN; self.return_requested=False
+        await super().on_start()
+        self.agent.status = TRANSPORT_WAITING_FOR_RETURN
+        self.return_requested = False
 
     async def run(self):
         """
-        Resolve a return point, verify autonomy, and initiate ElectricTaxi return.
+        Request or use a return position and plan the return movement.
 
-        Missing return-point data triggers FleetManager resolution.
+        Without a known return position, one request is sent to the fleet manager
+        and the state waits for a ``taxi_return`` answer.
 
-        When the return point is known, straight-line distance is used for the
-        autonomy check while ``move_to()`` provides the routed distance recorded in
-        the pending auxiliary movement.
+        Without enough autonomy for the return, execution enters
+        ``TRANSPORT_NEEDS_CHARGING`` with the service still open.
 
-        Insufficient autonomy diverts to ``TRANSPORT_NEEDS_CHARGING`` without
-        clearing the return point or completed service context.
+        Successful route planning reduces autonomy and enters
+        ``TRANSPORT_MOVING_TO_RETURN``. Already being at the return point emits a
+        zero-distance auxiliary movement, forgets the service and the return
+        position, and makes the ElectricTaxi available.
 
-        Successful route setup deducts the straight-line return estimate and
-        enters ``TRANSPORT_MOVING_TO_RETURN``.
-
-        Already being at the return point completes an explicit zero-distance
-        auxiliary movement and ends the retained service cycle.
-
-        Route-resolution failures discard any pending return movement and retry
-        this state without changing the already completed customer lifecycle.
+        Route and unexpected failures keep the ElectricTaxi in
+        ``TRANSPORT_WAITING_FOR_RETURN``.
         """
         if not self.agent.has_return_position():
             if not self.return_requested:
-                await self.request_return_position(); self.return_requested=True
-            msg=await self.receive(timeout=5)
-            if not msg: self.return_requested=False; self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
-            if msg.get_metadata("performative")!=INFORM_PERFORMATIVE: self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
-            try: content=json.loads(msg.body)
-            except (json.JSONDecodeError,TypeError): self.return_requested=False; self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
-            if content.get("request_type")!="taxi_return": self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
-            return_position=content.get("return_position")
-            if return_position is None: self.return_requested=False; self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
+                await self.request_return_position()
+                self.return_requested = True
+            msg = await self.receive(timeout=5)
+            if not msg:
+                self.return_requested = False
+                self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+                return
+            if msg.get_metadata("performative") != INFORM_PERFORMATIVE:
+                self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+                return
+            try:
+                content = json.loads(msg.body)
+            except (json.JSONDecodeError, TypeError):
+                self.return_requested = False
+                self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+                return
+            if content.get("request_type") != "taxi_return":
+                self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+                return
+            return_position = content.get("return_position")
+            if return_position is None:
+                self.return_requested = False
+                self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+                return
             self.agent.set_return_position(return_position)
-        return_position=self.agent.get_return_position()
-        if return_position is None: self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
-        return_km=self.agent.calculate_distance_km(self.agent.get_position(),return_position)
+        return_position = self.agent.get_return_position()
+        if return_position is None:
+            self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+            return
+        return_km = self.agent.calculate_distance_km(self.agent.get_position(), return_position)
         if not self.agent.has_enough_autonomy_km(return_km):
-            self.agent.status=TRANSPORT_NEEDS_CHARGING; self.agent.set_busy(); self.set_next_state(TRANSPORT_NEEDS_CHARGING); return
+            self.agent.status = TRANSPORT_NEEDS_CHARGING
+            self.agent.set_busy()
+            self.set_next_state(TRANSPORT_NEEDS_CHARGING)
+            return
         try:
-            distance,_osrm_duration,_speed_based_duration=await self.agent.move_to(return_position)
-            if not self.set_pending_movement("auxiliary",distance,require_service=False): raise RuntimeError("Unable to register Electric Taxi return movement.")
+            await self.agent.move_to(return_position)
             self.agent.decrease_autonomy_km(return_km)
-            self.agent.status=TRANSPORT_MOVING_TO_RETURN; self.set_next_state(TRANSPORT_MOVING_TO_RETURN); return
+            self.agent.status = TRANSPORT_MOVING_TO_RETURN
+            self.set_next_state(TRANSPORT_MOVING_TO_RETURN)
+            return
         except AlreadyInDestination:
-            self.set_pending_movement("auxiliary",0,require_service=False); self.complete_pending_movement(); self.clear_service_context()
-            self.agent.clear_return_position(); self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="auxiliary", distance_m=0.0),
+            )
+            self.agent.set("service", None)
+            self.agent.clear_return_position()
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         except PathRequestException:
-            self.discard_pending_movement(); await self.agent.sleep(1); self.agent.status=TRANSPORT_WAITING_FOR_RETURN; self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
+            await self.agent.sleep(1)
+            self.agent.status = TRANSPORT_WAITING_FOR_RETURN
+            self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+            return
         except Exception as e:
-            logger.error("Unexpected error returning electric taxi [{}]: {}".format(self.agent.name,e)); self.discard_pending_movement(); self.agent.status=TRANSPORT_WAITING_FOR_RETURN; self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
+            logger.error("Unexpected error returning electric taxi [{}]: {}".format(self.agent.name, e))
+            self.agent.status = TRANSPORT_WAITING_FOR_RETURN
+            self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+            return
+
 
 class ElectricTaxiMovingToReturnState(ElectricTaxiStrategyBehaviour):
     """
-    Monitor auxiliary movement toward the ElectricTaxi return point.
+    Monitor the movement back to the return point.
 
-    MovableMixin performs physical return movement while the ElectricTaxi
-    remains unavailable for new services.
-
-    Confirmed arrival completes the pending auxiliary movement, clears the
-    retained completed mobility-service context and return position, restores
-    availability, and transitions to ``TRANSPORT_WAITING``.
-
-    If the return position disappears before arrival, the pending movement is
-    discarded and execution returns to
-    ``TRANSPORT_WAITING_FOR_RETURN``.
+    On arrival the auxiliary ``movement_completed`` is emitted with the route
+    distance, the service and the return position are forgotten, and the
+    ElectricTaxi becomes available.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_MOVING_TO_RETURN
+        await super().on_start()
+        self.agent.status = TRANSPORT_MOVING_TO_RETURN
 
     async def run(self):
         """
-        Monitor ElectricTaxi return movement until completion.
+        Check arrival at the return point.
 
-        Missing return-point state discards pending movement and restarts
-        return-point resolution.
-
-        While physical movement remains incomplete, the state waits one second and
-        remains active.
-
-        Arrival emits the pending auxiliary movement, clears retained service and
-        return contexts, restores availability, and returns to
+        A missing return position goes back to ``TRANSPORT_WAITING_FOR_RETURN``.
+        Before arrival the state waits one second. Arrival emits the auxiliary
+        movement, forgets the service and the return position, and enters
         ``TRANSPORT_WAITING``.
         """
-        return_position=self.agent.get_return_position()
+        return_position = self.agent.get_return_position()
         if return_position is None:
-            self.discard_pending_movement(); self.agent.status=TRANSPORT_WAITING_FOR_RETURN; self.set_next_state(TRANSPORT_WAITING_FOR_RETURN); return
+            self.agent.status = TRANSPORT_WAITING_FOR_RETURN
+            self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
+            return
         if not self.agent.is_in_destination():
-            await self.agent.sleep(1); self.set_next_state(TRANSPORT_MOVING_TO_RETURN); return
-        self.complete_pending_movement(); self.clear_service_context(); self.agent.clear_return_position(); self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            await self.agent.sleep(1)
+            self.set_next_state(TRANSPORT_MOVING_TO_RETURN)
+            return
+        # Event: movement_completed
+        self.agent.events_store.emit(
+            event_type="movement_completed",
+            details=dict(self.agent.get("service"), phase="auxiliary", distance_m=float(self.agent.last_route_distance)),
+        )
+        self.agent.set("service", None)
+        self.agent.clear_return_position()
+        self.agent.status = TRANSPORT_WAITING
+        self.agent.set_available()
+        self.set_next_state(TRANSPORT_WAITING)
+        return
+
 
 class FSMElectricTaxiBehaviour(FSMSimfleetBehaviour):
     """
@@ -2628,7 +1649,7 @@ class FSMElectricTaxiBehaviour(FSMSimfleetBehaviour):
         self.add_state(TRANSPORT_IN_WAITING_LIST, ElectricTaxiInWaitingListState())
         self.add_state(TRANSPORT_CHARGING, ElectricTaxiChargingState())
         self.add_state(TRANSPORT_WAITING_FOR_RETURN, ElectricTaxiWaitingForReturnState())
-        self.add_state(TRANSPORT_MOVING_TO_RETURN,ElectricTaxiMovingToReturnState())
+        self.add_state(TRANSPORT_MOVING_TO_RETURN, ElectricTaxiMovingToReturnState())
 
         # Define transitions between states
 
@@ -2714,40 +1735,30 @@ class FSMElectricTaxiBehaviour(FSMSimfleetBehaviour):
 
 class NRPElectricTaxiWaitingState(ElectricTaxiStrategyBehaviour):
     """
-    Idle request-screening state of the NRP ElectricTaxi FSM.
+    Wait for customer requests while the NPR ElectricTaxi is available.
 
-    The transport waits for canonical ElectricTaxi customer requests and uses
-    the same schema-1.0 negotiation contract as the standard ElectricTaxi.
-
-    A valid REQUEST_PERFORMATIVE is stored as a pending offer before autonomy
-    is evaluated.
-
-    Sufficient autonomy sends a PROPOSE_PERFORMATIVE and advances to
-    ``TRANSPORT_WAITING_FOR_APPROVAL``.
-
-    Insufficient autonomy cancels the unresolved proposal, clears the pending
-    offer, and enters ``TRANSPORT_NEEDS_CHARGING``. No mobility-service
-    context has been created at that point, so no ``service_failed`` event is
-    emitted.
-
-    Missing or unsupported messages remain in ``TRANSPORT_WAITING``.
+    A REQUEST_PERFORMATIVE creates the service from the request. With enough
+    autonomy for the whole service the NPR ElectricTaxi proposes it; otherwise it
+    cancels the proposal, forgets the service and goes to charge.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_WAITING
 
     async def run(self):
         """
-        Receive one NRP ElectricTaxi request and screen it against autonomy.
+        Receive one customer request and answer it.
 
-        A valid schema-1.0 request becomes a pending proposal.
+        The service identifiers are stored with ``self.agent.set("service", ...)``
+        and sent in the PROPOSE_PERFORMATIVE, so the customer can match the answer
+        to its request.
 
-        Sufficient autonomy sends the proposal and advances to customer approval.
-        Insufficient autonomy cancels the unresolved proposal and diverts the
-        ElectricTaxi into the charging circuit.
+        Without enough autonomy for the service, the proposal is cancelled with
+        the same identifiers, the service is forgotten and execution enters
+        ``TRANSPORT_NEEDS_CHARGING``.
 
-        Customer-service lifecycle creation remains deferred until a later valid
-        ACCEPT_PERFORMATIVE.
+        Other or missing messages keep the NPR ElectricTaxi waiting.
         """
         msg = await self.receive(timeout=60)
         if not msg:
@@ -2757,35 +1768,35 @@ class NRPElectricTaxiWaitingState(ElectricTaxiStrategyBehaviour):
         content = json.loads(msg.body)
         performative = msg.get_metadata("performative")
         if performative == REQUEST_PERFORMATIVE:
-            if self.store_pending_offer(content) is None:
-                logger.warning(
-                    "Agent[{}]: Ignoring request without valid schema-1.0 identifiers.".format(
-                        self.agent.name
-                    )
-                )
+            if content.get("service_id") is None:
+                logger.warning("Agent[{}]: Ignoring request without service_id.".format(self.agent.name))
                 self.set_next_state(TRANSPORT_WAITING)
                 return
-
+            service = {
+                "service_id": content["service_id"],
+                "modality": "electric_taxi",
+                "user_id": self.agent.bare_jid(content["customer_id"]),
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+            }
+            self.agent.set("service", service)
 
             if not self.agent.has_enough_autonomy_for_service(
                 content["origin"],
                 content["dest"]
             ):
 
-
                 await self.cancel_proposal(
                     content["customer_id"],
-                    self.pending_offer_message_details(),
+                    dict(self.agent.get("service")),
                 )
-                self.clear_pending_offer()
+                self.agent.set("service", None)
                 self.set_next_state(TRANSPORT_NEEDS_CHARGING)
                 return
             else:
 
-
                 await self.send_proposal(
                     content["customer_id"],
-                    self.pending_offer_message_details(),
+                    dict(self.agent.get("service")),
                 )
                 self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
                 return
@@ -2796,54 +1807,44 @@ class NRPElectricTaxiWaitingState(ElectricTaxiStrategyBehaviour):
 
 class NPRElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
     """
-    Resolve the customer response to a pending NRP ElectricTaxi proposal.
+    Resolve the customer response to an NPR ElectricTaxi proposal.
 
-    Matching acceptance activates message correlation and performs a second
-    autonomy validation for the complete estimated customer trip.
+    Only answers about the proposed service are considered.
 
-    If autonomy is no longer sufficient, the accepted proposal is cancelled,
-    active message context is cleared, the ElectricTaxi remains unavailable,
-    and execution enters ``TRANSPORT_NEEDS_CHARGING`` without creating a
-    canonical mobility-service lifecycle.
+    On ACCEPT_PERFORMATIVE the complete service distance is checked against the
+    remaining autonomy. Without enough autonomy the proposal is cancelled, the
+    service is forgotten and the NPR ElectricTaxi goes to charge.
 
-    With sufficient autonomy, the service context is created,
-    ``service_assigned`` is emitted, the customer is bound to the transport,
-    and approach movement begins.
+    With enough autonomy the NPR ElectricTaxi emits ``service_assigned``, binds the
+    customer, informs it and starts the approach movement.
 
-    Matching refusal clears the pending offer and returns directly to normal
-    waiting.
+    A refusal forgets the proposed service and returns to waiting.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_WAITING_FOR_APPROVAL
 
     async def run(self):
         """
-        Process acceptance or refusal of the pending NRP ElectricTaxi proposal.
+        Process acceptance or refusal of the current NPR ElectricTaxi proposal.
 
-        Valid acceptance first recalculates the complete service distance.
+        On acceptance with enough autonomy the state:
 
-        Insufficient autonomy cancels the accepted proposal and enters the
-        charging circuit before ``service_assigned`` is emitted.
+        1. emits ``service_assigned``;
+        2. binds the customer and marks the NPR ElectricTaxi busy;
+        3. informs the customer that approach movement is starting;
+        4. requests a route to the customer origin and reduces autonomy.
 
-        When autonomy is sufficient:
+        The approach ``movement_completed`` is emitted on arrival, in
+        ``NPRElectricTaxiMovingToCustomerState``. Already being at the pickup emits a
+        zero-distance approach movement and enters ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
 
-        1. the canonical service context is created;
-        2. ``service_assigned`` is emitted;
-        3. the customer is assigned;
-        4. the ElectricTaxi is marked busy;
-        5. approach movement to the customer is requested;
-        6. autonomy for the complete estimated trip is deducted;
-        7. the route is registered as pending ``phase="approach"`` movement.
+        Route failure or an unexpected error emits ``service_failed``, cancels the
+        customer interaction, forgets the service and returns to waiting.
 
-        Successful route setup enters ``TRANSPORT_MOVING_TO_CUSTOMER``.
-
-        Already being at pickup produces an explicit zero-distance approach
-        movement and advances directly to
-        ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
-
-        Approach-route and unexpected setup failures terminate the service and
-        recover to ``TRANSPORT_WAITING`` according to the current error path.
+        Invalid JSON, answers about another service and other performatives keep
+        the NPR ElectricTaxi waiting for the answer.
         """
         msg = await self.receive(timeout=60)
         if not msg:
@@ -2856,36 +1857,31 @@ class NPRElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
             return
         performative = msg.get_metadata("performative")
         if performative == ACCEPT_PERFORMATIVE:
-            if not self.message_matches_pending_offer(content):
+            if content.get("service_id") != self.agent.get("service")["service_id"]:
                 logger.warning("Agent[{}]: Ignoring stale or mismatched acceptance.".format(self.agent.name))
                 self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
                 return
-            active = self.activate_pending_offer(content)
             customer_id = content["customer_id"]
             if not self.agent.has_enough_autonomy_km(self.agent.calculate_service_km(content["origin"], content["dest"])):
                 await self.cancel_proposal(customer_id)
-                self.clear_active_message_context()
+                self.agent.set("service", None)
                 self.agent.set_busy()
                 self.agent.status = TRANSPORT_NEEDS_CHARGING
                 self.set_next_state(TRANSPORT_NEEDS_CHARGING)
                 return
             try:
-                context = self.create_service_context(
-                    service_id=active["service_id"], user_id=active["user_id"],
-                    transport_id=active["transport_id"], origin=active["origin"],
-                    destination=active["destination"], emit_requested=False,
+                # Event: service_assigned
+                self.agent.events_store.emit(
+                    event_type="service_assigned",
+                    details=dict(self.agent.get("service")),
                 )
-                if context is None or not self.assign_service(self.agent.jid):
-                    raise RuntimeError("Unable to establish Electric Taxi metrics service context.")
                 self.agent.add_assigned_customer(
                     customer_id=customer_id, origin=content["origin"], dest=content["dest"]
                 )
                 self.agent.set_busy()
                 await self.inform_customer(customer_id=customer_id, status=TRANSPORT_MOVING_TO_CUSTOMER)
-                distance, _osrm_duration, _speed_based_duration = await self.agent.move_to(content["origin"])
+                await self.agent.move_to(content["origin"])
                 self.agent.decrease_autonomy_km(self.agent.calculate_service_km(content["origin"], content["dest"]))
-                if not self.set_pending_movement("approach", distance):
-                    raise RuntimeError("Unable to register Electric Taxi approach movement.")
                 self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
                 self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
                 return
@@ -2897,8 +1893,11 @@ class NPRElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
                     )
                 )
 
-                self.set_pending_movement("approach", 0)
-                self.complete_pending_movement()
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(self.agent.get("service"), phase="approach", distance_m=0.0),
+                )
 
                 await self.inform_customer(
                     customer_id=customer_id,
@@ -2909,159 +1908,216 @@ class NPRElectricTaxiWaitingForApprovalState(ElectricTaxiStrategyBehaviour):
                 self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
                 return
             except PathRequestException:
-                self.fail_service("approach_route_failed")
-                self.discard_pending_movement()
-                await self.cancel_proposal(customer_id, {"terminal_status":"failed","failure_reason":"approach_route_failed"})
-                self.clear_service_context(); self.clear_active_message_context()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="approach_route_failed"),
+                )
+                await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_route_failed"})
+                self.agent.set("service", None)
                 if self.agent.get("assigned_customer"):
                     self.agent.remove_assigned_customer()
-                self.agent.status = TRANSPORT_WAITING; self.agent.set_available()
-                self.set_next_state(TRANSPORT_WAITING); return
+                self.agent.status = TRANSPORT_WAITING
+                self.agent.set_available()
+                self.set_next_state(TRANSPORT_WAITING)
+                return
             except Exception as e:
                 logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
-                self.fail_service("approach_unexpected_error")
-                self.discard_pending_movement()
-                await self.cancel_proposal(customer_id, {"terminal_status":"failed","failure_reason":"approach_unexpected_error"})
-                self.clear_service_context(); self.clear_active_message_context()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="approach_unexpected_error"),
+                )
+                await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_unexpected_error"})
+                self.agent.set("service", None)
                 if self.agent.get("assigned_customer"):
                     self.agent.remove_assigned_customer()
-                self.agent.status = TRANSPORT_WAITING; self.agent.set_available()
-                self.set_next_state(TRANSPORT_WAITING); return
+                self.agent.status = TRANSPORT_WAITING
+                self.agent.set_available()
+                self.set_next_state(TRANSPORT_WAITING)
+                return
         elif performative == REFUSE_PERFORMATIVE:
-            if not self.message_matches_pending_offer(content):
-                self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL); return
-            self.clear_pending_offer(); self.agent.set_available()
-            self.set_next_state(TRANSPORT_WAITING); return
+            if content.get("service_id") != self.agent.get("service")["service_id"]:
+                self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
+                return
+            self.agent.set("service", None)
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         self.set_next_state(TRANSPORT_WAITING_FOR_APPROVAL)
+
 
 class NPRElectricTaxiMovingToCustomerState(ElectricTaxiStrategyBehaviour):
     """
-    Monitor NRP ElectricTaxi approach movement toward the assigned customer.
+    Monitor the approach movement toward the assigned customer.
 
-    MovableMixin performs physical movement while this state observes arrival
-    and possible customer cancellation.
+    Physical movement is performed by MovableMixin. A REFUSE_PERFORMATIVE about
+    the current service cancels before pickup: ``service_failed`` is emitted,
+    the customer assignment is removed and the NPR ElectricTaxi returns to waiting.
 
-    A matching REFUSE_PERFORMATIVE before pickup emits ``service_failed`` with
-    ``customer_cancelled_before_pickup``, discards the incomplete approach
-    movement, clears active service state, and restores transport
-    availability.
-
-    Confirmed arrival emits the pending ``phase="approach"``
-    ``movement_completed`` event and informs the customer that the vehicle is
-    at the pickup location.
+    On arrival the approach ``movement_completed`` is emitted with the route
+    distance and the customer is informed that the NPR ElectricTaxi is at the
+    pickup location.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
+        await super().on_start()
+        self.agent.status = TRANSPORT_MOVING_TO_CUSTOMER
 
     async def run(self):
         """
-        Monitor approach movement until pickup arrival or cancellation.
+        Check arrival at the customer origin and react to cancellation.
 
-        Incomplete movement briefly waits for customer messages and otherwise
-        remains in ``TRANSPORT_MOVING_TO_CUSTOMER``.
+        While the NPR ElectricTaxi has not arrived, messages are received with a short
+        timeout. A refusal about the current service emits ``service_failed`` with
+        ``customer_cancelled_before_pickup``.
 
-        Matching customer refusal fails the service and discards pending movement.
-
-        Physical arrival completes the approach metric, informs the customer with
-        ``TRANSPORT_IN_CUSTOMER_PLACE``, and advances to
+        Arrival emits the approach ``movement_completed``, informs the customer with
+        ``TRANSPORT_IN_CUSTOMER_PLACE`` and advances to
         ``TRANSPORT_ARRIVED_AT_CUSTOMER``.
 
-        Route and unexpected movement errors terminate the active service and
-        recover to normal waiting.
+        Route and unexpected-error recovery returns the NPR ElectricTaxi to waiting.
         """
         customers = self.get("assigned_customer")
         if not customers:
-            self.discard_pending_movement(); self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         customer_id = next(iter(customers.items()))[0]
         try:
             if not self.agent.is_in_destination():
                 msg = await self.receive(timeout=2)
                 if msg and msg.get_metadata("performative") == REFUSE_PERFORMATIVE:
-                    try: content=json.loads(msg.body)
-                    except (json.JSONDecodeError,TypeError):
-                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER); return
-                    if not self.message_matches_active_service(content):
-                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER); return
-                    self.fail_service("customer_cancelled_before_pickup")
-                    self.discard_pending_movement()
-                    await self.cancel_proposal(customer_id,{"terminal_status":"failed","failure_reason":"customer_cancelled_before_pickup"})
-                    self.clear_service_context(); self.clear_active_message_context(); self.agent.remove_assigned_customer()
-                    self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-                self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER); return
-            self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=TRANSPORT_IN_CUSTOMER_PLACE)
-            self.agent.status=TRANSPORT_ARRIVED_AT_CUSTOMER; self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
+                    try:
+                        content = json.loads(msg.body)
+                    except (json.JSONDecodeError, TypeError):
+                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
+                        return
+                    if content.get("service_id") != self.agent.get("service")["service_id"]:
+                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
+                        return
+                    # Event: service_failed
+                    self.agent.events_store.emit(
+                        event_type="service_failed",
+                        details=dict(self.agent.get("service"), failure_reason="customer_cancelled_before_pickup"),
+                    )
+                    await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "customer_cancelled_before_pickup"})
+                    self.agent.set("service", None)
+                    self.agent.remove_assigned_customer()
+                    self.agent.status = TRANSPORT_WAITING
+                    self.agent.set_available()
+                    self.set_next_state(TRANSPORT_WAITING)
+                    return
+                self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
+                return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="approach", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE)
+            self.agent.status = TRANSPORT_ARRIVED_AT_CUSTOMER
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
         except AlreadyInDestination:
-            if not self.complete_pending_movement():
-                self.set_pending_movement("approach",0); self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=TRANSPORT_IN_CUSTOMER_PLACE)
-            self.agent.status=TRANSPORT_ARRIVED_AT_CUSTOMER; self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="approach", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=TRANSPORT_IN_CUSTOMER_PLACE)
+            self.agent.status = TRANSPORT_ARRIVED_AT_CUSTOMER
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
         except PathRequestException:
-            self.fail_service("approach_route_failed"); self.discard_pending_movement()
-            await self.cancel_proposal(customer_id,{"terminal_status":"failed","failure_reason":"approach_route_failed"})
-            self.clear_service_context(); self.clear_active_message_context(); self.agent.remove_assigned_customer()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="approach_route_failed"),
+            )
+            await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_route_failed"})
+            self.agent.set("service", None)
+            self.agent.remove_assigned_customer()
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         except Exception as e:
-            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name,e))
-            self.fail_service("approach_unexpected_error"); self.discard_pending_movement()
-            await self.cancel_proposal(customer_id,{"terminal_status":"failed","failure_reason":"approach_unexpected_error"})
-            self.clear_service_context(); self.clear_active_message_context(); self.agent.remove_assigned_customer()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="approach_unexpected_error"),
+            )
+            await self.cancel_proposal(customer_id, {"terminal_status": "failed", "failure_reason": "approach_unexpected_error"})
+            self.agent.set("service", None)
+            self.agent.remove_assigned_customer()
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+
 
 class NPRElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
     """
-    Wait for customer boarding at the NRP ElectricTaxi pickup location.
+    Wait for customer boarding at the NPR ElectricTaxi pickup location.
 
     Matching INFORM_PERFORMATIVE with ``CUSTOMER_IN_TRANSPORT`` transfers the
-    customer into onboard state and emits ``service_started``.
-
-    Movement toward the customer destination is then resolved and registered
-    as pending ``phase="service"`` movement.
+    customer into onboard state, emits ``service_started`` and starts the
+    movement toward the customer destination; the service ``movement_completed``
+    is emitted on arrival.
 
     The destination leg is not deducted from autonomy a second time because the
     complete estimated customer trip was reserved during proposal acceptance.
 
     Matching cancellation fails the service at pickup and restores the
-    ElectricTaxi to normal waiting.
+    NPR ElectricTaxi to normal waiting.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_ARRIVED_AT_CUSTOMER
+        await super().on_start()
+        self.agent.status = TRANSPORT_ARRIVED_AT_CUSTOMER
 
     async def run(self):
         """
-        Process customer boarding or cancellation at the pickup location.
+        Process customer boarding or cancellation at the pickup point.
 
-        CUSTOMER_IN_TRANSPORT:
+        CUSTOMER_IN_TRANSPORT moves the customer into onboard state and emits
+        ``service_started`` before destination route resolution.
 
-        - moves the customer into onboard state;
-        - emits ``service_started``;
-        - clears pre-pickup assignment;
-        - resolves movement to the customer destination;
-        - registers pending ``phase="service"`` movement.
+        Successful route planning advances to ``TRANSPORT_MOVING_TO_DESTINATION``;
+        the service ``movement_completed`` is emitted on arrival.
 
-        Successful route setup enters
-        ``TRANSPORT_MOVING_TO_DESTINATION``.
-
-        If the destination already equals the current position, a zero-distance
-        service movement is emitted and execution advances directly to
+        If pickup and destination already coincide, a zero-distance service
+        movement is emitted and the FSM advances directly to
         ``TRANSPORT_ARRIVED_AT_DESTINATION``.
 
-        A destination PathRequestException restores the straight-line autonomy
-        reserved for the unexecuted service leg before failing the service.
+        A destination PathRequestException restores the straight-line
+        ``service_km`` reserved for the unexecuted destination leg, emits
+        ``service_failed``, forgets the service, and returns to waiting.
 
-        Other unexpected setup errors follow the existing failure path without
-        changing the current autonomy-recovery policy.
+        Other unexpected service-setup failures follow the existing failure path.
         """
-        msg=await self.receive(timeout=60)
-        if not msg: self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
-        try: content=json.loads(msg.body)
-        except (json.JSONDecodeError,TypeError): self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
-        performative=msg.get_metadata("performative")
-        if performative in (INFORM_PERFORMATIVE,CANCEL_PERFORMATIVE) and not self.message_matches_active_service(content):
-            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
-        if performative==INFORM_PERFORMATIVE and content.get("status")==CUSTOMER_IN_TRANSPORT:
-            customers=self.get("assigned_customer")
-            if not customers: self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER); return
+        msg = await self.receive(timeout=60)
+        if not msg:
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
+        try:
+            content = json.loads(msg.body)
+        except (json.JSONDecodeError, TypeError):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
+        performative = msg.get_metadata("performative")
+        if (performative in (INFORM_PERFORMATIVE, CANCEL_PERFORMATIVE)
+                and content.get("service_id") != self.agent.get("service")["service_id"]):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+            return
+        if performative == INFORM_PERFORMATIVE and content.get("status") == CUSTOMER_IN_TRANSPORT:
+            customers = self.get("assigned_customer")
+            if not customers:
+                self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+                return
             customer_id = next(iter(customers.items()))[0]
             dest = next(iter(customers.items()))[1]["destination"]
 
@@ -3074,32 +2130,29 @@ class NPRElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                 self.agent.add_customer_in_transport(
                     customer_id=customer_id,
                     dest=dest,
-                    service_id=self.get_service_context()["service_id"],
+                    service_id=self.agent.get("service")["service_id"],
                 )
 
-                if not self.start_service(self.agent.jid):
-                    raise RuntimeError(
-                        "Unable to emit Electric Taxi service start."
-                    )
+                # Event: service_started
+                self.agent.events_store.emit(
+                    event_type="service_started",
+                    details=dict(self.agent.get("service")),
+                )
 
                 self.agent.remove_assigned_customer()
 
-                distance, _osrm_duration, _speed_based_duration = (
-                    await self.agent.move_to(dest)
-                )
-
-                if not self.set_pending_movement("service", distance):
-                    raise RuntimeError(
-                        "Unable to register Electric Taxi service movement."
-                    )
+                await self.agent.move_to(dest)
 
                 self.agent.status = TRANSPORT_MOVING_TO_DESTINATION
                 self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION)
                 return
 
             except AlreadyInDestination:
-                self.set_pending_movement("service", 0)
-                self.complete_pending_movement()
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(self.agent.get("service"), phase="service", distance_m=0.0),
+                )
 
                 await self.inform_customer(
                     customer_id=customer_id,
@@ -3115,8 +2168,11 @@ class NPRElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                 # autonomy that had been reserved for that unexecuted leg.
                 self.agent.increase_autonomy_km(service_km)
 
-                self.fail_service("service_route_failed")
-                self.discard_pending_movement()
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="service_route_failed"),
+                )
 
                 await self.cancel_customer(
                     customer_id,
@@ -3126,8 +2182,7 @@ class NPRElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                     },
                 )
 
-                self.clear_service_context()
-                self.clear_active_message_context()
+                self.agent.set("service", None)
 
                 if customer_id in self.agent.get("current_customer"):
                     self.agent.remove_customer_in_transport(customer_id)
@@ -3137,171 +2192,226 @@ class NPRElectricTaxiArrivedAtCustomerState(ElectricTaxiStrategyBehaviour):
                 self.set_next_state(TRANSPORT_WAITING)
                 return
             except Exception as e:
-                logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name,e))
-                self.fail_service("service_unexpected_error"); self.discard_pending_movement()
-                await self.cancel_customer(customer_id,{"terminal_status":"failed","failure_reason":"service_unexpected_error"})
-                self.clear_service_context(); self.clear_active_message_context()
-                if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-                self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-        elif performative==CANCEL_PERFORMATIVE:
-            self.fail_service("customer_cancelled_at_pickup"); self.discard_pending_movement()
-            self.clear_service_context(); self.clear_active_message_context()
-            if self.agent.get("assigned_customer"): self.agent.remove_assigned_customer()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+                logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
+                # Event: service_failed
+                self.agent.events_store.emit(
+                    event_type="service_failed",
+                    details=dict(self.agent.get("service"), failure_reason="service_unexpected_error"),
+                )
+                await self.cancel_customer(customer_id, {"terminal_status": "failed", "failure_reason": "service_unexpected_error"})
+                self.agent.set("service", None)
+                if customer_id in self.agent.get("current_customer"):
+                    self.agent.remove_customer_in_transport(customer_id)
+                self.agent.status = TRANSPORT_WAITING
+                self.agent.set_available()
+                self.set_next_state(TRANSPORT_WAITING)
+                return
+        elif performative == CANCEL_PERFORMATIVE:
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="customer_cancelled_at_pickup"),
+            )
+            self.agent.set("service", None)
+            if self.agent.get("assigned_customer"):
+                self.agent.remove_assigned_customer()
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+
 
 class NPRElectricTaxiMovingToCustomerDestState(ElectricTaxiStrategyBehaviour):
     """
-    Monitor active NRP ElectricTaxi passenger movement to destination.
+    Monitor passenger transport toward the service destination.
 
-    MovableMixin performs physical movement while this state waits for arrival.
-
-    Confirmed arrival emits the pending ``phase="service"``
-    ``movement_completed`` event and informs the customer with
-    ``CUSTOMER_IN_DEST``.
-
-    The FSM then waits in ``TRANSPORT_ARRIVED_AT_DESTINATION`` for explicit
-    customer-side lifecycle completion.
-
-    Route or unexpected movement failure terminates the active service and
-    restores normal transport availability.
+    Physical movement is performed by MovableMixin. On arrival the service
+    ``movement_completed`` is emitted with the route distance and the customer
+    is informed with ``CUSTOMER_IN_DEST``. Route and unexpected failures emit
+    ``service_failed`` and return to waiting.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_MOVING_TO_DESTINATION
+        await super().on_start()
+        self.agent.status = TRANSPORT_MOVING_TO_DESTINATION
 
     async def run(self):
         """
-        Monitor NRP customer-service movement until destination or failure.
+        Check arrival at the service destination.
 
-        Incomplete movement remains active after a one-second asynchronous wait.
+        Without a current customer the NPR ElectricTaxi returns to waiting. Arrival
+        emits the service ``movement_completed``, informs the customer and enters
+        ``TRANSPORT_ARRIVED_AT_DESTINATION``.
 
-        Arrival completes the pending service movement and informs the customer
-        that the destination has been reached.
-
-        AlreadyInDestination completes an existing pending movement or emits an
-        explicit zero-distance service movement.
-
-        Route and unexpected errors fail the canonical service, clear onboard
-        customer state, restore availability, and return to waiting.
+        Route failure or an unexpected error emits ``service_failed``, cancels the
+        customer, forgets the service and returns to waiting.
         """
-        customers=self.get("current_customer")
-        if not customers: self.discard_pending_movement(); self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-        customer_id=next(iter(customers.items()))[0]
+        customers = self.get("current_customer")
+        if not customers:
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+        customer_id = next(iter(customers.items()))[0]
         try:
             if not self.agent.is_in_destination():
-                await self.agent.sleep(1); self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION); return
-            self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=CUSTOMER_IN_DEST)
-            self.agent.status=TRANSPORT_ARRIVED_AT_DESTINATION; self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
+                await self.agent.sleep(1)
+                self.set_next_state(TRANSPORT_MOVING_TO_DESTINATION)
+                return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="service", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=CUSTOMER_IN_DEST)
+            self.agent.status = TRANSPORT_ARRIVED_AT_DESTINATION
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
         except AlreadyInDestination:
-            if not self.complete_pending_movement(): self.set_pending_movement("service",0); self.complete_pending_movement()
-            await self.inform_customer(customer_id=customer_id,status=CUSTOMER_IN_DEST)
-            self.agent.status=TRANSPORT_ARRIVED_AT_DESTINATION; self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
+            # Event: movement_completed
+            self.agent.events_store.emit(
+                event_type="movement_completed",
+                details=dict(self.agent.get("service"), phase="service", distance_m=float(self.agent.last_route_distance)),
+            )
+            await self.inform_customer(customer_id=customer_id, status=CUSTOMER_IN_DEST)
+            self.agent.status = TRANSPORT_ARRIVED_AT_DESTINATION
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
         except PathRequestException:
-            self.fail_service("service_route_failed"); self.discard_pending_movement()
-            await self.cancel_customer(customer_id,{"terminal_status":"failed","failure_reason":"service_route_failed"})
-            self.clear_service_context(); self.clear_active_message_context()
-            if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="service_route_failed"),
+            )
+            await self.cancel_customer(customer_id, {"terminal_status": "failed", "failure_reason": "service_route_failed"})
+            self.agent.set("service", None)
+            if customer_id in self.agent.get("current_customer"):
+                self.agent.remove_customer_in_transport(customer_id)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         except Exception as e:
-            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name,e))
-            self.fail_service("service_unexpected_error"); self.discard_pending_movement()
-            await self.cancel_customer(customer_id,{"terminal_status":"failed","failure_reason":"service_unexpected_error"})
-            self.clear_service_context(); self.clear_active_message_context()
-            if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+            logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="service_unexpected_error"),
+            )
+            await self.cancel_customer(customer_id, {"terminal_status": "failed", "failure_reason": "service_unexpected_error"})
+            self.agent.set("service", None)
+            if customer_id in self.agent.get("current_customer"):
+                self.agent.remove_customer_in_transport(customer_id)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+
 
 class NPRElectricTaxiArrivedAtCustomerDestState(ElectricTaxiStrategyBehaviour):
     """
-    Resolve customer-side completion after NRP ElectricTaxi destination
-    arrival.
+    Wait for the customer's confirmation at the destination.
 
-    Physical arrival alone does not emit ``service_completed``. Canonical
-    completion remains owned by the customer strategy.
+    The customer emits ``service_completed``. When it confirms
+    ``CUSTOMER_IN_DEST``, the NPR ElectricTaxi removes the onboard customer,
+    increments its completed assignments, forgets the service and returns
+    directly to ``TRANSPORT_WAITING``: this variant has no return point.
 
-    Matching INFORM_PERFORMATIVE with ``CUSTOMER_IN_DEST`` mirrors that
-    completion locally through ``mark_service_completed()``, removes the
-    onboard customer, clears active message and service contexts, increments
-    completed assignments, immediately restores ElectricTaxi availability, and
-    returns to ``TRANSPORT_WAITING``.
-
-    Unlike the standard ElectricTaxi FSM, NRP has no FleetManager return-point
-    phase after successful customer service.
-
-    Matching cancellation emits ``service_failed`` and performs terminal
-    cleanup before returning to waiting.
+    A cancellation about the current service emits ``service_failed`` and
+    returns to waiting.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_ARRIVED_AT_DESTINATION
+        await super().on_start()
+        self.agent.status = TRANSPORT_ARRIVED_AT_DESTINATION
 
     async def run(self):
         """
-        Process the terminal customer message for an NRP ElectricTaxi service.
+        Resolve the customer's terminal message.
 
-        CUSTOMER_IN_DEST mirrors already emitted customer-side completion without
-        producing a duplicate ``service_completed`` event.
+        INFORM_PERFORMATIVE with ``CUSTOMER_IN_DEST`` emits nothing: the customer
+        already emitted ``service_completed``. The service is forgotten and the
+        NPR ElectricTaxi becomes available in ``TRANSPORT_WAITING``.
 
-        The customer, active message context, and canonical service context are
-        then cleared. Completed assignments are incremented and the ElectricTaxi
-        becomes immediately available for another service.
+        A cancellation emits ``service_failed`` with
+        ``customer_cancelled_at_destination``, forgets the service and returns to
+        ``TRANSPORT_WAITING``.
 
-        CANCEL_PERFORMATIVE records
-        ``customer_cancelled_at_destination`` as ``service_failed`` and performs
-        terminal cleanup.
-
-        Timeouts, malformed payloads, and stale messages remain in
-        ``TRANSPORT_ARRIVED_AT_DESTINATION``.
+        Invalid JSON and messages about another service keep the NPR ElectricTaxi
+        in ``TRANSPORT_ARRIVED_AT_DESTINATION``.
         """
-        customers=self.get("current_customer")
-        if not customers: self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-        customer_id=next(iter(customers.items()))[0]
-        msg=await self.receive(timeout=60)
-        if not msg: self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
-        try: content=json.loads(msg.body)
-        except (json.JSONDecodeError,TypeError): self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
-        performative=msg.get_metadata("performative")
-        if performative in (INFORM_PERFORMATIVE,CANCEL_PERFORMATIVE) and not self.message_matches_active_service(content):
-            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION); return
-        if performative==INFORM_PERFORMATIVE and content.get("status")==CUSTOMER_IN_DEST:
-            if not self.mark_service_completed(): logger.warning("Agent[{}]: Could not mirror completed NRP Electric Taxi service.".format(self.agent.name))
-            self.agent.remove_customer_in_transport(customer_id); self.clear_active_message_context(); self.agent.increment_completed_assignments(); self.clear_service_context()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
-        if performative==CANCEL_PERFORMATIVE:
-            self.fail_service("customer_cancelled_at_destination"); self.discard_pending_movement(); self.clear_service_context(); self.clear_active_message_context()
-            if customer_id in self.agent.get("current_customer"): self.agent.remove_customer_in_transport(customer_id)
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+        customers = self.get("current_customer")
+        if not customers:
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+        customer_id = next(iter(customers.items()))[0]
+        msg = await self.receive(timeout=60)
+        if not msg:
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
+        try:
+            content = json.loads(msg.body)
+        except (json.JSONDecodeError, TypeError):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
+        performative = msg.get_metadata("performative")
+        if (performative in (INFORM_PERFORMATIVE, CANCEL_PERFORMATIVE)
+                and content.get("service_id") != self.agent.get("service")["service_id"]):
+            self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+            return
+        if performative == INFORM_PERFORMATIVE and content.get("status") == CUSTOMER_IN_DEST:
+            self.agent.remove_customer_in_transport(customer_id)
+            self.agent.increment_completed_assignments()
+            self.agent.set("service", None)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
+        if performative == CANCEL_PERFORMATIVE:
+            # Event: service_failed
+            self.agent.events_store.emit(
+                event_type="service_failed",
+                details=dict(self.agent.get("service"), failure_reason="customer_cancelled_at_destination"),
+            )
+            self.agent.set("service", None)
+            if customer_id in self.agent.get("current_customer"):
+                self.agent.remove_customer_in_transport(customer_id)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+
 
 class NPRElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
     """
-    Discover a charging station for the NRP ElectricTaxi and start travel
-    toward it.
+    Choose a charging station and start travelling to it.
 
-    The ElectricTaxi remains busy while charging is required and therefore
-    cannot accept another customer service.
+    Entering the state marks the NPR ElectricTaxi busy so it cannot accept a new
+    customer while charging is required.
 
-    When no usable station list is available, charging-station positions are
-    requested for the configured service type and the state retries.
+    When no usable station list is available, station positions are requested
+    for the configured charging ``service_type`` and the state retries.
 
-    A nearby station is selected, stored as the current charging target, and
-    associated with a new independent ``charging_id`` before physical travel
-    begins.
+    The nearest station is selected and a charging session is created in
+    ``self.agent.get("charging")`` with a new ``charging_id``. The same
+    session is used for arrival, charging start and charging completion.
 
-    Route-based travel to the station is registered as canonical
-    ``phase="auxiliary"`` movement. Autonomy consumption uses
-    ChargeableMixin's straight-line geographic estimate, while movement
-    metrics retain the routed distance returned by ``move_to()``.
+    Travel to the station is an auxiliary movement, emitted on arrival.
+    Autonomy is reduced with ChargeableMixin's straight-line estimate to the
+    station.
 
-    Successful travel setup advances to
-    ``TRANSPORT_MOVING_TO_STATION``.
+    If the NPR ElectricTaxi is already at the station, a zero-distance auxiliary
+    ``movement_completed`` and ``charging_arrived`` are emitted, station access
+    is requested, and execution advances to ``TRANSPORT_IN_STATION_PLACE``.
 
-    If the ElectricTaxi is already at the station, an explicit zero-distance
-    auxiliary movement and ``charging_arrived`` are emitted immediately before
-    station access is requested.
-
-    Charging-route failures abandon the unfinished charging attempt, clear the
-    selected station, and retry from ``TRANSPORT_NEEDS_CHARGING``.
+    A route or unexpected failure forgets the charging session, clears the
+    station selection and retries from ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_NEEDS_CHARGING
@@ -3309,27 +2419,21 @@ class NPRElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
 
     async def run(self):
         """
-        Resolve a charging station and initiate NRP ElectricTaxi travel toward it.
+        Resolve one charging station and start travel toward it.
 
-        Missing station candidates keep the FSM in
-        ``TRANSPORT_NEEDS_CHARGING``.
+        Missing station candidates keep the FSM in ``TRANSPORT_NEEDS_CHARGING``.
 
-        Once a station is selected, a charging context is created before movement
-        starts so arrival, service start, and completion share one
-        ``charging_id``.
+        Once a station is selected, the charging session is created if there is
+        none. Successful route planning enters ``TRANSPORT_MOVING_TO_STATION``.
 
-        Straight-line station distance is used for autonomy consumption, whereas
-        ``move_to()`` supplies the distance stored in the pending auxiliary
-        movement.
+        Being already at the station emits the zero-distance auxiliary movement and
+        ``charging_arrived`` and requests station access directly.
 
-        Successful route setup enters ``TRANSPORT_MOVING_TO_STATION``.
+        The auxiliary movement has ``None`` for ``service_id`` and ``user_id``
+        when no service is open.
 
-        Already being at the station completes a zero-distance auxiliary movement,
-        emits ``charging_arrived``, requests charging service, and enters
-        ``TRANSPORT_IN_STATION_PLACE``.
-
-        Route and unexpected setup errors discard incomplete movement, abandon the
-        charging context, clear station selection, and retry.
+        Failed route setup forgets the charging session and retries station
+        selection.
         """
         if self.agent.get_stations() is None or self.agent.get_number_stations() < 1:
             logger.info(
@@ -3373,10 +2477,13 @@ class NPRElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
 
         # A charging_id is independent from service_id. It is created before travel
         # so the same session is used for physical arrival/start/completion.
-        if self.get_charging_context() is None:
-            if self.create_charging_context(station_id) is None:
-                self.set_next_state(TRANSPORT_NEEDS_CHARGING)
-                return
+        if self.agent.get("charging") is None:
+            self.agent.set("charging", {
+                "charging_id": str(uuid4()),
+                "modality": "electric_taxi",
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+                "station_id": self.agent.bare_jid(station_id),
+            })
 
         try:
             await self.go_to_the_station(station_id, station_position)
@@ -3384,21 +2491,28 @@ class NPRElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
                 self.agent.get_position(), station_position
             )
             try:
-                distance, _osrm_duration, _speed_based_duration = await self.agent.move_to(
-                    station_position
-                )
-                if not self.set_pending_movement(
-                    "auxiliary", distance, require_service=False
-                ):
-                    raise RuntimeError("Unable to register charging-station movement.")
+                await self.agent.move_to(station_position)
                 self.agent.decrease_autonomy_km(travel_km)
                 self.agent.status = TRANSPORT_MOVING_TO_STATION
                 self.set_next_state(TRANSPORT_MOVING_TO_STATION)
                 return
             except AlreadyInDestination:
-                self.set_pending_movement("auxiliary", 0, require_service=False)
-                self.complete_pending_movement()
-                self.charging_arrived()
+                service = self.agent.get("service") or {
+                    "service_id": None,
+                    "modality": "electric_taxi",
+                    "user_id": None,
+                    "transport_id": self.agent.bare_jid(self.agent.jid),
+                }
+                # Event: movement_completed
+                self.agent.events_store.emit(
+                    event_type="movement_completed",
+                    details=dict(service, phase="auxiliary", distance_m=0.0),
+                )
+                # Event: charging_arrived
+                self.agent.events_store.emit(
+                    event_type="charging_arrived",
+                    details=dict(self.agent.get("charging")),
+                )
                 arguments = {
                     "transport_need": self.agent.max_autonomy_km - self.agent.current_autonomy_km
                 }
@@ -3411,62 +2525,73 @@ class NPRElectricTaxiNeedsChargingState(ElectricTaxiStrategyBehaviour):
                 return
         except PathRequestException:
             logger.error("Agent[{}]: The agent could not get a path to station [{}].".format(self.agent.name, station_id))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         except Exception as e:
             logger.error("Unexpected error in transport [{}]: {}".format(self.agent.name, e))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
 
+
 class NPRElectricTaxiMovingToStationState(ElectricTaxiStrategyBehaviour):
     """
-    Monitor NRP ElectricTaxi movement toward the selected charging station.
+    Monitor travel to the selected charging station.
 
-    MovableMixin performs physical movement while this state observes station
-    arrival.
+    Physical movement is performed by MovableMixin. On arrival, the auxiliary
+    ``movement_completed`` and ``charging_arrived`` are emitted and station
+    access is requested.
 
-    Confirmed arrival completes the pending ``phase="auxiliary"`` movement,
-    ensures that a charging context exists, emits ``charging_arrived``, and
-    requests access to the station service.
-
-    Successful arrival advances to ``TRANSPORT_IN_STATION_PLACE``.
-
-    Route or unexpected movement failure discards the incomplete movement,
-    abandons the charging attempt, clears station state, and returns to
-    ``TRANSPORT_NEEDS_CHARGING``.
+    A route or unexpected failure forgets the charging session, drops the
+    station and returns to ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_MOVING_TO_STATION
 
     async def _arrive_and_request(self):
         """
-        Finalize station arrival and request NRP ElectricTaxi charging access.
+        Emit the station arrival and request charging access.
 
-        The pending auxiliary movement is completed first. A charging context is
-        created when necessary, ``charging_arrived`` is emitted exactly once, and
-        the remaining charging need is sent to the selected station.
-
-        Successful preparation advances to
-        ``TRANSPORT_IN_STATION_PLACE``.
+        The auxiliary ``movement_completed`` uses the route distance of the trip
+        and the identifiers of the service still open, or ``None`` for
+        ``service_id`` and ``user_id`` when there is none. The charging session is
+        created if there is none, ``charging_arrived`` is emitted, and the station
+        receives a request with the NPR ElectricTaxi's remaining charging need.
 
         Returns:
-            bool: True when station-arrival processing was prepared successfully.
+            bool: True once the station access request has been sent.
         """
         station_id = self.agent.get_current_station()
-        self.complete_pending_movement()
-        if self.get_charging_context() is None:
-            if self.create_charging_context(station_id) is None:
-                return False
-        self.charging_arrived()
+        service = self.agent.get("service") or {
+            "service_id": None,
+            "modality": "electric_taxi",
+            "user_id": None,
+            "transport_id": self.agent.bare_jid(self.agent.jid),
+        }
+        # Event: movement_completed
+        self.agent.events_store.emit(
+            event_type="movement_completed",
+            details=dict(service, phase="auxiliary", distance_m=float(self.agent.last_route_distance)),
+        )
+        if self.agent.get("charging") is None:
+            self.agent.set("charging", {
+                "charging_id": str(uuid4()),
+                "modality": "electric_taxi",
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+                "station_id": self.agent.bare_jid(station_id),
+            })
+        # Event: charging_arrived
+        self.agent.events_store.emit(
+            event_type="charging_arrived",
+            details=dict(self.agent.get("charging")),
+        )
         arguments = {
             "transport_need": self.agent.max_autonomy_km - self.agent.current_autonomy_km
         }
@@ -3480,19 +2605,15 @@ class NPRElectricTaxiMovingToStationState(ElectricTaxiStrategyBehaviour):
 
     async def run(self):
         """
-        Monitor NRP movement to the charging station until arrival or recovery.
+        Monitor movement to the charging station until arrival or recovery.
 
-        While physical movement is incomplete, the state sleeps asynchronously for
-        one second and remains in ``TRANSPORT_MOVING_TO_STATION``.
+        Incomplete movement remains in ``TRANSPORT_MOVING_TO_STATION`` after a
+        one-second asynchronous wait.
 
-        Confirmed arrival delegates to ``_arrive_and_request()``.
+        Arrival delegates to ``_arrive_and_request()``.
 
-        AlreadyInDestination ensures an explicit auxiliary movement exists,
-        including zero distance when necessary, before the station-arrival
-        lifecycle is processed.
-
-        Charging-route failures abandon the current attempt and return to station
-        discovery.
+        Route and unexpected failures forget the charging session and return to
+        station selection.
         """
         try:
             if not self.agent.is_in_destination():
@@ -3502,78 +2623,61 @@ class NPRElectricTaxiMovingToStationState(ElectricTaxiStrategyBehaviour):
             await self._arrive_and_request()
             return
         except AlreadyInDestination:
-            if not self.complete_pending_movement():
-                self.set_pending_movement("auxiliary", 0, require_service=False)
             await self._arrive_and_request()
             return
         except PathRequestException:
             logger.error("Agent[{}]: The agent could not complete the path to charging station.".format(self.agent.name))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         except Exception as e:
             logger.error("Unexpected charging-route error in [{}]: {}".format(self.agent.name, e))
-            self.discard_pending_movement()
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
 
+
 class NPRElectricTaxiInStationState(ElectricTaxiStrategyBehaviour):
     """
-    Wait for charging-station admission after NRP ElectricTaxi arrival.
+    Wait for the station's admission answer.
 
-    ``charging_arrived`` has already been emitted before this state begins.
-
-    A matching ACCEPT_PERFORMATIVE admits the ElectricTaxi to the station
-    waiting list and advances to ``TRANSPORT_IN_WAITING_LIST``. Admission does
-    not yet mean that charging has started.
-
-    A matching REFUSE_PERFORMATIVE abandons the current internal charging
-    context, clears station state, and returns to
-    ``TRANSPORT_NEEDS_CHARGING``.
-
-    Previously emitted charging milestones remain in the event log, so a
-    refused session after physical arrival is reconstructed as unfinished.
-
-    Timeouts, malformed messages, unrelated performatives, and mismatched
-    station identities keep the ElectricTaxi in this state.
+    Only messages from the station of the current charging session are
+    considered. ACCEPT_PERFORMATIVE moves the NPR ElectricTaxi to the waiting list.
+    REFUSE_PERFORMATIVE forgets the charging session without an event, drops
+    the station and returns to ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_IN_STATION_PLACE
 
     async def run(self):
         """
-        Resolve NRP charging-station admission or refusal.
+        Resolve the station's admission answer.
 
-        ACCEPT from the station associated with the active charging context moves
-        the ElectricTaxi into the station waiting list.
+        Messages from another station, invalid JSON and other performatives keep
+        the NPR ElectricTaxi in ``TRANSPORT_IN_STATION_PLACE``.
 
-        REFUSE from that station abandons the unfinished charging attempt and
-        restarts station selection.
-
-        Station identity is validated before either transition.
+        Acceptance enters ``TRANSPORT_IN_WAITING_LIST``. Refusal forgets the
+        charging session, drops the station and restarts station selection; the
+        already emitted ``charging_arrived`` remains an unfinished session.
         """
         msg = await self.receive(timeout=60)
         if not msg:
             self.set_next_state(TRANSPORT_IN_STATION_PLACE)
             return
         try:
-            content = json.loads(msg.body)
+            json.loads(msg.body)  # Messages that are not JSON are ignored.
         except (json.JSONDecodeError, TypeError):
             self.set_next_state(TRANSPORT_IN_STATION_PLACE)
             return
         performative = msg.get_metadata("performative")
         if performative == ACCEPT_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 logger.warning("Agent[{}]: Ignoring charging-station ACCEPT with mismatched station.".format(self.agent.name))
                 self.set_next_state(TRANSPORT_IN_STATION_PLACE)
                 return
@@ -3581,46 +2685,41 @@ class NPRElectricTaxiInStationState(ElectricTaxiStrategyBehaviour):
             self.set_next_state(TRANSPORT_IN_WAITING_LIST)
             return
         if performative == REFUSE_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 self.set_next_state(TRANSPORT_IN_STATION_PLACE)
                 return
             # The already-emitted arrival remains an unfinished charging session.
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         self.set_next_state(TRANSPORT_IN_STATION_PLACE)
 
+
 class NPRElectricTaxiInWaitingListState(ElectricTaxiStrategyBehaviour):
     """
-    Wait in the charging-station queue until NRP charging service begins.
+    Wait in the station queue until charging starts.
 
-    Matching INFORM_PERFORMATIVE with a truthy ``serving`` value emits
-    ``charging_started`` and advances to ``TRANSPORT_CHARGING``.
-
-    A matching station refusal abandons the unfinished charging context, clears
-    station state, and returns to ``TRANSPORT_NEEDS_CHARGING``.
-
-    Timeouts, malformed messages, mismatched stations, and non-serving informs
-    keep the ElectricTaxi in the waiting list.
+    INFORM_PERFORMATIVE with ``serving`` from the session's station emits
+    ``charging_started`` and enters ``TRANSPORT_CHARGING``. A refusal forgets
+    the charging session and returns to ``TRANSPORT_NEEDS_CHARGING``.
     """
+
     async def on_start(self):
         await super().on_start()
         self.agent.status = TRANSPORT_IN_WAITING_LIST
 
     async def run(self):
         """
-        Wait for confirmation that NRP ElectricTaxi charging is starting.
+        Resolve one waiting-list message from the charging station.
 
-        A matching ``serving`` notification must successfully emit
-        ``charging_started`` before the FSM enters ``TRANSPORT_CHARGING``.
+        Messages from another station, invalid JSON and unrelated messages keep the
+        NPR ElectricTaxi in ``TRANSPORT_IN_WAITING_LIST``.
 
-        A station refusal abandons the current unfinished charging attempt and
-        restarts station selection.
+        ``serving`` emits ``charging_started`` and enters ``TRANSPORT_CHARGING``.
+        A refusal forgets the charging session, drops the station and returns to
+        ``TRANSPORT_NEEDS_CHARGING``.
         """
         msg = await self.receive(timeout=5)
         if not msg:
@@ -3633,80 +2732,82 @@ class NPRElectricTaxiInWaitingListState(ElectricTaxiStrategyBehaviour):
             return
         performative = msg.get_metadata("performative")
         if performative == INFORM_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 self.set_next_state(TRANSPORT_IN_WAITING_LIST)
                 return
             if content.get("serving"):
-                if not self.charging_started():
-                    logger.warning("Agent[{}]: Charging start milestone could not be emitted.".format(self.agent.name))
-                    self.set_next_state(TRANSPORT_IN_WAITING_LIST)
-                    return
+                # Event: charging_started
+                self.agent.events_store.emit(
+                    event_type="charging_started",
+                    details=dict(self.agent.get("charging")),
+                )
                 self.agent.status = TRANSPORT_CHARGING
                 self.set_next_state(TRANSPORT_CHARGING)
                 return
         elif performative == REFUSE_PERFORMATIVE:
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
                 self.set_next_state(TRANSPORT_IN_WAITING_LIST)
                 return
-            self.abandon_charging_context()
+            self.agent.set("charging", None)
             await self.drop_station()
             self.agent.status = TRANSPORT_NEEDS_CHARGING
             self.set_next_state(TRANSPORT_NEEDS_CHARGING)
             return
         self.set_next_state(TRANSPORT_IN_WAITING_LIST)
 
+
 class NPRElectricTaxiChargingState(ElectricTaxiStrategyBehaviour):
     """
-    Wait for completion of the active NRP ElectricTaxi charging session.
+    Wait until the station reports that charging has finished.
 
-    A session completes only when the station associated with the current
-    charging context sends REQUEST_PROTOCOL / INFORM_PERFORMATIVE with a
-    truthy ``charged`` field.
-
-    Successful completion emits ``charging_completed``, restores autonomy to
-    its configured maximum, clears station state, and removes the completed
-    charging context.
-
-    Because the NRP strategy has no post-service return-point lifecycle,
-    successful charging always makes the ElectricTaxi available and returns
-    directly to ``TRANSPORT_WAITING``.
-
-    Other messages, malformed payloads, mismatched stations, and timeouts keep
-    the vehicle in ``TRANSPORT_CHARGING``.
+    INFORM_PERFORMATIVE with ``charged`` from the session's station emits
+    ``charging_completed``, restores full autonomy, drops the station and
+    forgets the charging session. The NPR ElectricTaxi then becomes available:
+    this variant has no return point to resume.
     """
+
     async def on_start(self):
-        await super().on_start(); self.agent.status=TRANSPORT_CHARGING
+        await super().on_start()
+        self.agent.status = TRANSPORT_CHARGING
 
     async def run(self):
         """
-        Process completion of the active NRP charging session.
+        Resolve the station's charging-completion message.
 
-        Matching station completion must first emit ``charging_completed``.
-        Full autonomy is then restored, station state is cleared, and the completed
-        charging context is removed.
+        Messages from another station, invalid JSON and unrelated messages keep the
+        NPR ElectricTaxi in ``TRANSPORT_CHARGING``.
 
-        The NRP ElectricTaxi subsequently becomes available and returns directly
-        to ``TRANSPORT_WAITING``.
+        On ``charged``, ``charging_completed`` is emitted, autonomy is restored,
+        the station is dropped, the charging session is forgotten and the NPR
+        ElectricTaxi becomes available in ``TRANSPORT_WAITING``.
         """
-        msg=await self.receive(timeout=60)
-        if not msg: self.set_next_state(TRANSPORT_CHARGING); return
-        try: content=json.loads(msg.body)
-        except (json.JSONDecodeError,TypeError): self.set_next_state(TRANSPORT_CHARGING); return
-        if msg.get_metadata("protocol")==REQUEST_PROTOCOL and msg.get_metadata("performative")==INFORM_PERFORMATIVE and content.get("charged"):
-            if not self.charging_message_matches_context(
-                content,
-                msg.sender
-            ): self.set_next_state(TRANSPORT_CHARGING); return
-            if not self.charging_completed(): self.set_next_state(TRANSPORT_CHARGING); return
-            self.agent.increase_full_autonomy_km(); await self.drop_station(); self.clear_charging_context()
-            self.agent.status=TRANSPORT_WAITING; self.agent.set_available(); self.set_next_state(TRANSPORT_WAITING); return
+        msg = await self.receive(timeout=60)
+        if not msg:
+            self.set_next_state(TRANSPORT_CHARGING)
+            return
+        try:
+            content = json.loads(msg.body)
+        except (json.JSONDecodeError, TypeError):
+            self.set_next_state(TRANSPORT_CHARGING)
+            return
+        if msg.get_metadata("protocol") == REQUEST_PROTOCOL and msg.get_metadata("performative") == INFORM_PERFORMATIVE and content.get("charged"):
+            if self.agent.bare_jid(msg.sender) != self.agent.get("charging")["station_id"]:
+                self.set_next_state(TRANSPORT_CHARGING)
+                return
+            # Event: charging_completed
+            self.agent.events_store.emit(
+                event_type="charging_completed",
+                details=dict(self.agent.get("charging")),
+            )
+            self.agent.increase_full_autonomy_km()
+            await self.drop_station()
+            self.agent.set("charging", None)
+            self.agent.status = TRANSPORT_WAITING
+            self.agent.set_available()
+            self.set_next_state(TRANSPORT_WAITING)
+            return
         self.set_next_state(TRANSPORT_CHARGING)
+
 
 class FSMNPRElectricTaxiBehaviour(FSMSimfleetBehaviour):
     """
@@ -3724,22 +2825,23 @@ class FSMNPRElectricTaxiBehaviour(FSMSimfleetBehaviour):
         ``charging_id``.
 
     The strategy deliberately omits the standard ElectricTaxi post-service
-    return-point lifecycle. Successful customer completion clears the mobility
-    service context and returns directly to ``TRANSPORT_WAITING``.
+    return-point lifecycle. Successful customer completion forgets the service
+    and returns directly to ``TRANSPORT_WAITING``.
 
     Likewise, successful charging always restores availability and returns to
     ``TRANSPORT_WAITING``; there is no
     ``TRANSPORT_WAITING_FOR_RETURN`` recovery branch.
 
-    NRP remains part of the canonical ``electric_taxi`` modality rather than
-    defining a separate public metrics modality.
+    NPR emits its events with the ``electric_taxi`` modality; it is not a
+    separate metrics modality.
 
     Generic FSM lifecycle instrumentation is inherited from
     FSMSimfleetBehaviour.
     """
+
     def setup(self):
         """
-        Register NRP ElectricTaxi states and permitted transitions.
+        Register NPR ElectricTaxi states and permitted transitions.
         """
         # ============================================================
         # States
