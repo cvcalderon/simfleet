@@ -38,8 +38,8 @@ class MobilityStatisticsClass(BaseStatisticsClass):
     """
     Build canonical mobility metrics from completed SimFleet event logs.
 
-    The processor implements public metrics schema 1.0 for the supported
-    mobility modalities. It consumes canonical strategy events, validates
+    The processor implements public metrics schema 1.0 for every mobility
+    modality found in the events. It consumes canonical strategy events, validates
     their minimum contract, reconstructs service and charging lifecycles, and
     exports one deterministic JSON document per modality.
 
@@ -53,32 +53,27 @@ class MobilityStatisticsClass(BaseStatisticsClass):
 
     SCHEMA_VERSION = "1.0"
 
-    MODALITIES = (
-        "taxi",
-        "delivery",
-        "electric_taxi",
-        "public_transport",
-        "sharing",
-        "station_sharing",
-    )
-
-    TRANSPORT_MODALITIES = {
-        "taxi",
-        "delivery",
-        "electric_taxi",
-        "public_transport",
+    # Modalities known by SimFleet. Their files are always written, even
+    # without events. "transports": the modality has a list of vehicles and
+    # its total distance is the vehicles' distance; without it, the total
+    # distance is the customers' recorded distance.
+    #
+    # Any other modality found in the events is also computed, with
+    # DEFAULT_PROFILE. A subclass can add its own profile:
+    #     MODALITY_PROFILES = dict(MobilityStatisticsClass.MODALITY_PROFILES,
+    #                              scooter={"transports": False})
+    MODALITY_PROFILES = {
+        "taxi": {"transports": True},
+        "delivery": {"transports": True},
+        "electric_taxi": {"transports": True},
+        "public_transport": {"transports": True},
+        "sharing": {"transports": False},
+        "station_sharing": {"transports": False},
     }
+
+    DEFAULT_PROFILE = {"transports": True}
 
     MOVEMENT_PHASES = {"approach", "service", "auxiliary"}
-
-    OUTPUT_FILES = {
-        "taxi": "simfleet_metrics_taxi.json",
-        "delivery": "simfleet_metrics_delivery.json",
-        "electric_taxi": "simfleet_metrics_electrictaxi.json",
-        "public_transport": "simfleet_metrics_publictransport.json",
-        "sharing": "simfleet_metrics_sharing.json",
-        "station_sharing": "simfleet_metrics_stationsharing.json",
-    }
 
     def __init__(self, simulation_id: Optional[str] = None, output_dir: str = "."):
         """
@@ -101,7 +96,8 @@ class MobilityStatisticsClass(BaseStatisticsClass):
     def run(self, events_log: Log) -> None:
         """Calculate, export and print schema-1.0 mobility metrics.
 
-        Preserve the Simulator entry point and the six modality output files.
+        Preserve the Simulator entry point. Each modality is written to
+        ``simfleet_metrics_<modality without underscores>.json``.
         """
         self.calculate(events_log)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -109,7 +105,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
             try:
                 self.export_to_json(
                     result,
-                    str(self.output_dir / self.OUTPUT_FILES[modality]),
+                    str(self.output_dir / "simfleet_metrics_{}.json".format(modality.replace("_", ""))),
                 )
             except OSError as exc:
                 self._warn(
@@ -131,9 +127,9 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         canonical_events = self._canonical_events(events_log)
         simulation_id = self._resolve_simulation_id(canonical_events)
 
-        events_by_modality: Dict[str, List[Any]] = {modality: [] for modality in self.MODALITIES}
+        events_by_modality: Dict[str, List[Any]] = {modality: [] for modality in self.MODALITY_PROFILES}
         for event in canonical_events:
-            events_by_modality[self._details(event)["modality"]].append(event)
+            events_by_modality.setdefault(self._details(event)["modality"], []).append(event)
 
         for modality, events in events_by_modality.items():
             try:
@@ -191,8 +187,8 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         if not self.results:
             return
         print("Simulation Results:")
-        for modality in self.MODALITIES:
-            summary = self.results[modality]["summary"]
+        for modality, result in self.results.items():
+            summary = result["summary"]
             print(
                 "{}: services={} completed={} failed={} unfinished={}".format(
                     modality,
@@ -313,7 +309,8 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         Events whose ``event_type`` is not in ``EVENT_CONTRACT`` are silently
         excluded. An event of the contract is kept only when:
 
-        - its ``modality`` is one of ``MODALITIES``;
+        - its ``modality`` is a non-empty string; a modality without a profile
+          in ``MODALITY_PROFILES`` is kept and reported once as new;
         - every field that ``EVENT_CONTRACT`` lists for it is present;
         - for ``movement_completed``, ``phase`` is one of ``MOVEMENT_PHASES``
           and ``distance_m`` is a finite non-negative number;
@@ -331,6 +328,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         """
         raw_events = list(getattr(events_log, "events", []) or [])
         canonical: List[Tuple[int, Any]] = []
+        new_modalities = set()
 
         for index, event in enumerate(raw_events):
             event_type = getattr(event, "event_type", None)
@@ -339,7 +337,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
 
             details = self._details(event)
             modality = details.get("modality")
-            if modality not in self.MODALITIES:
+            if not isinstance(modality, str) or not modality:
                 self._warn(
                     "Canonical event {} from {} has missing/invalid modality {!r}; ignored.".format(
                         event_type,
@@ -348,6 +346,9 @@ class MobilityStatisticsClass(BaseStatisticsClass):
                     )
                 )
                 continue
+            if modality not in self.MODALITY_PROFILES and modality not in new_modalities:
+                new_modalities.add(modality)
+                self._warn("New modality {!r}: computed with DEFAULT_PROFILE.".format(modality))
 
             missing = [field for field in EVENT_CONTRACT[event_type] if details.get(field) is None]
             if missing:
@@ -612,7 +613,7 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         per-transport charging-session counts.
 
         Args:
-            modality (str): Supported modality identifier.
+            modality (str): Modality identifier.
             events (list): Canonical events belonging to the modality.
             simulation_id (str | None): Selected simulation identifier.
 
@@ -622,7 +623,8 @@ class MobilityStatisticsClass(BaseStatisticsClass):
         user_services = self._build_user_services(modality, events)
         service_index = {record["service_id"]: record for record in user_services}
 
-        if modality in self.TRANSPORT_MODALITIES:
+        profile = self.MODALITY_PROFILES.get(modality, self.DEFAULT_PROFILE)
+        if profile["transports"]:
             transports = self._build_transports(modality, events, service_index)
         else:
             transports = []
@@ -1430,7 +1432,8 @@ class MobilityStatisticsClass(BaseStatisticsClass):
             completion_rate = None
             failure_rate = None
 
-        if modality in {"sharing", "station_sharing"}:
+        profile = self.MODALITY_PROFILES.get(modality, self.DEFAULT_PROFILE)
+        if not profile["transports"]:
             distance_source = user_services
             total_distance_field = "total_recorded_distance_m"
         else:
