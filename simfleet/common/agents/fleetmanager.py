@@ -549,6 +549,7 @@ class ResourceRegistrationForFleetBehaviour(CyclicBehaviour):
                         )
         except CancelledError:
             logger.debug("Cancelling async tasks...")
+            raise
         except Exception as e:
             logger.error(
                 "EXCEPTION in RegisterBehaviour of Manager {}: {}".format(

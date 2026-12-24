@@ -1146,6 +1146,7 @@ class PublicTransportNetworkQueryBehaviour(
             logger.debug(
                 "Cancelling public transport network query behaviour."
             )
+            raise
 
         except Exception as exc:
 

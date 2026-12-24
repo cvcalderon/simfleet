@@ -151,6 +151,7 @@ class RegistrationBehaviour(CyclicBehaviour):
                     logger.debug("Agent[{}]: Registration in the directory".format(self.agent.name))
         except CancelledError:
             logger.debug("Agent[{}]: Cancelling async tasks...".format(self.agent.name))
+            raise
         except Exception as e:
             logger.error(
                 "Agent[{}]: EXCEPTION in RegisterBehaviour: {}".format(

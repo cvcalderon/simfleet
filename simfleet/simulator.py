@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import math
 import threading
 import time
 from datetime import datetime
@@ -1480,9 +1481,10 @@ class CoordinationBehaviour(CyclicBehaviour):
     async def process_requests(self):
         """ Processes queue requests (queue of CyclicBehaviour) in concurrency. """
         while True:
-            msg = await self.queue.get()
+            msg = await self.receive(timeout=math.inf)
+            if msg is None:
+                return
             await self.handle_request(msg)
-            self.queue.task_done()
 
     async def handle_request(self, msg):
         """ Processes a single request and sends the response. """

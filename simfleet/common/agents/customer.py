@@ -233,6 +233,7 @@ class TravelBehaviour(CyclicBehaviour):
                     await self.agent.update_travel_position(msg.sender, content)
         except CancelledError:
             logger.debug("Cancelling async tasks...")
+            raise
         except Exception as e:
             logger.error(
                 "EXCEPTION in Travel Behaviour of Customer [{}]: {}".format(

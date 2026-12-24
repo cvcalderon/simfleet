@@ -1,9 +1,10 @@
 import json
+import math
 from asyncio import CancelledError
 
 from loguru import logger
 from spade.agent import Agent
-from spade.agent import CyclicBehaviour
+from spade.behaviour import CyclicBehaviour
 from spade.message import Message
 from spade.template import Template
 
@@ -169,6 +170,7 @@ class RegistrationBehaviour(CyclicBehaviour):
                     await self.send_confirmation(agent_id)
         except CancelledError:
             logger.debug("Cancelling async tasks...")
+            raise
         except Exception as e:
             logger.error(
                 "Agent[{}]: EXCEPTION in DirectoryRegister Behaviour of Directory: {}".format(
@@ -187,9 +189,10 @@ class DirectoryStrategyBehaviour(CyclicBehaviour):
     async def process_requests(self):
         """ Processes queue (queue of CyclicBehaviour) requests in concurrency. """
         while True:
-            msg = await self.queue.get()
+            msg = await self.receive(timeout=math.inf)
+            if msg is None:
+                return
             await self.handle_request(msg)
-            self.queue.task_done()
 
     async def handle_request(self, msg):
         """ Processes a single request and sends the response. """

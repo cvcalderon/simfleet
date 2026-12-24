@@ -314,6 +314,7 @@ class RegistrationBehaviour(CyclicBehaviour):
                     self.kill(exit_code="Fleet Registration Rejected")
         except CancelledError:
             logger.debug("Cancelling async tasks...")
+            raise
         except Exception as e:
             logger.error(
                 "EXCEPTION in RegisterBehaviour of agent [{}]: {}".format(

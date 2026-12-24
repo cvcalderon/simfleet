@@ -349,6 +349,7 @@ class PublicTransportStopRegistrationBehaviour(CyclicBehaviour):
             logger.debug(
                 "Cancelling public transport stop registration behaviour."
             )
+            raise
 
         except Exception as exc:
 
@@ -647,6 +648,7 @@ class PublicTransportStopStrategyBehaviour(CyclicBehaviour):
             logger.debug(
                 "Cancelling public transport stop strategy."
             )
+            raise
 
         except Exception as exc:
 

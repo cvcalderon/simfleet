@@ -298,6 +298,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
 
         except CancelledError:
             logger.debug("Cancelling async tasks...")
+            raise
 
         except Exception as e:
             logger.error(

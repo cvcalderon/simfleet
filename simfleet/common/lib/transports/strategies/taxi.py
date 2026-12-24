@@ -631,6 +631,14 @@ class TaxiMovingToCustomerState(TaxiStrategyBehaviour):
                         self.agent.set_available()
                         self.set_next_state(TRANSPORT_WAITING)
                         return
+                    else:
+                        logger.warning(
+                            "Agent[{}]: Unexpected message with performative [{}] ignored.".format(
+                                self.agent.name, performative
+                            )
+                        )
+                        self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
+                        return
 
                 else:
                     self.set_next_state(TRANSPORT_MOVING_TO_CUSTOMER)
@@ -879,6 +887,22 @@ class TaxiArrivedAtCustomerState(TaxiStrategyBehaviour):
                         self.agent.set_available()
                         self.set_next_state(TRANSPORT_WAITING)
                         return
+                else:
+                    logger.warning(
+                        "Agent[{}]: Unexpected INFORM status [{}] ignored.".format(
+                            self.agent.name, status
+                        )
+                    )
+                    self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+                    return
+            else:
+                logger.warning(
+                    "Agent[{}]: INFORM without status ignored.".format(
+                        self.agent.name
+                    )
+                )
+                self.set_next_state(TRANSPORT_ARRIVED_AT_CUSTOMER)
+                return
 
         elif performative == CANCEL_PERFORMATIVE:
             # Event: service_failed
@@ -1124,6 +1148,22 @@ class TaxiArrivedAtCustomerDestState(TaxiStrategyBehaviour):
                         )
                         self.set_next_state(TRANSPORT_WAITING_FOR_RETURN)
                         return
+                    else:
+                        logger.warning(
+                            "Agent[{}]: Unexpected INFORM status [{}] ignored.".format(
+                                self.agent.name, status
+                            )
+                        )
+                        self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+                        return
+                else:
+                    logger.warning(
+                        "Agent[{}]: INFORM without status ignored.".format(
+                            self.agent.name
+                        )
+                    )
+                    self.set_next_state(TRANSPORT_ARRIVED_AT_DESTINATION)
+                    return
 
             elif performative == CANCEL_PERFORMATIVE:
                 # Event: service_failed

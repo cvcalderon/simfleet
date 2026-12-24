@@ -1249,6 +1249,7 @@ class PublicTransportPatternBehaviour(
             logger.debug(
                 "Cancelling public transport pattern behaviour."
             )
+            raise
 
         except Exception as exc:
 

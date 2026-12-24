@@ -710,6 +710,7 @@ class SharingStationRegistrationBehaviour(CyclicBehaviour):
             logger.debug(
                 "Cancelling async tasks..."
             )
+            raise
 
         except Exception as e:
             logger.error(
