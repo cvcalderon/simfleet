@@ -88,9 +88,9 @@ def main(name, output, max_time, autorun, config, verbose):
 
             sys.exit(0)
 
-        except Exception as e:
-            logger.error(f"An error occurred: {e}")
-            sys.exit(0)
+        except Exception:
+            logger.exception("The simulation failed")
+            sys.exit(1)
 
     spade.run(run_simulation())
 

@@ -514,14 +514,17 @@ class SimulatorAgent(Agent):
     def is_simulation_finished(self):
         """
         Checks if the simulation is finished.
-        A simulation is finished if the max simulation time has been reached or when the fleetmanager says it.
+        A simulation is finished when it has been stopped (Stop button) or when the
+        maximum simulation time has been reached.
 
         Returns:
             bool: whether the simulation is finished or not.
         """
+        if self.stopped:
+            return True
         if self.config.max_time is None:
             return False
-        return self.time_is_out() or self.stopped
+        return self.time_is_out()
 
     def time_is_out(self):
         """
