@@ -2,8 +2,10 @@ import asyncio
 import io
 import json
 import math
+import sys
 import threading
 import time
+import zlib
 from datetime import datetime
 from pathlib import Path
 from typing import List
@@ -28,6 +30,8 @@ from simfleet.utils.routing import request_path as async_request_path
 from simfleet.config.settings import set_default_strategies, set_default_metrics
 
 from simfleet.utils.events import Log
+from simfleet.utils.status import get_phase
+from simfleet.utils.helpers import write_json, get_versions
 
 from simfleet.communications.protocol import (
     REQUEST_PERFORMATIVE,
@@ -36,6 +40,46 @@ from simfleet.communications.protocol import (
 )
 
 faker_factory = faker.Factory.create()
+
+# States of the simulation
+LOADING = "LOADING"
+READY = "READY"
+RUNNING = "RUNNING"
+STOPPING = "STOPPING"
+FINISHED = "FINISHED"
+FAILED = "FAILED"
+
+# Reasons of a finished simulation
+MAX_TIME_REACHED = "max_time reached"
+STOPPED_BY_USER = "stopped by user"
+STOPPED_BEFORE_RUN = "stopped before run"
+
+# Maximum number of routes sent in one request of the web interface
+MAX_ROUTES = 300
+
+
+class SimulationError(Exception):
+    """
+    An error that stops the simulation (for example, an agent that cannot be created).
+    Its message is shown to the user without a traceback.
+    """
+
+
+def describe_error(error):
+    """
+    Returns a short description of an error, for the messages shown to the user.
+
+    Args:
+        error (Exception): the error.
+
+    Returns:
+        str: the description.
+    """
+    if isinstance(error, KeyError):
+        return 'missing field "{}"'.format(error.args[0] if error.args else "")
+    if isinstance(error, (SimulationError, ImportError)):
+        return str(error)
+    return "{}: {}".format(type(error).__name__, error)
 
 
 class SimulatorAgent(Agent):
@@ -50,10 +94,26 @@ class SimulatorAgent(Agent):
     After these tasks are done in the Simulator constructor, the simulation is started when the ``run`` method is called.
     """
 
-    def __init__(self, config, agentjid, password):
+    def __init__(self, config, agentjid, password, results_dir=None):
         self.config = config
 
         super().__init__(jid=agentjid, password=password)
+
+        # State of the simulation: LOADING, READY, RUNNING, STOPPING, FINISHED or FAILED
+        self.simulation_state = None
+        self.simulation_reason = None
+        self.simulation_message = None
+        self.run_requested = False
+        self.started_at = datetime.now()
+        self.run_at = None
+        self.finished_at = None
+        # Folder where the results of the run are written (None: no results are written)
+        self.results_dir = Path(results_dir) if results_dir else None
+        self.xmpp_mode = "external"
+        # Icons sent to the web interface: data URI -> key, and key -> data URI
+        self.icon_names = {}
+        self.icon_keys = {}
+        self.icon_catalog = {}
 
         self.pretty_name = (
             "({})".format(self.config.simulation_name)
@@ -125,6 +185,45 @@ class SimulatorAgent(Agent):
 
         self.template_path = self.base_path / "templates"
 
+        self.set_state(LOADING)
+
+    def set_state(self, state, reason=None, message=None):
+        """
+        Changes the state of the simulation and writes it in the log.
+
+        Args:
+            state (str): LOADING, READY, RUNNING, STOPPING, FINISHED or FAILED.
+            reason (str): why the simulation finished (max_time reached, stopped by user or stopped before run).
+            message (str): the error of a FAILED simulation.
+        """
+        self.simulation_state = state
+        self.simulation_reason = reason
+        self.simulation_message = message
+        if state == FAILED:
+            logger.error("Simulation state: FAILED ({})".format(message))
+        elif reason:
+            logger.info("Simulation state: {} ({})".format(state, reason))
+        else:
+            logger.info("Simulation state: {}".format(state))
+
+    def fail(self, message):
+        """
+        Marks the simulation as FAILED. The simulation stops and the program ends with exit code 1.
+
+        Args:
+            message (str): the error.
+        """
+        if self.simulation_state != FAILED:
+            self.set_state(FAILED, message=message)
+
+    def finish_reason(self):
+        """
+        Returns why the simulation is finishing: stopped before run, stopped by user or max_time reached.
+        """
+        if self.stopped:
+            return STOPPED_BY_USER if self.run_at else STOPPED_BEFORE_RUN
+        return MAX_TIME_REACHED
+
     async def setup(self):
         logger.info("Simulator agent running")
         self.web.add_get("/app", self.index_controller, "index.html")
@@ -136,6 +235,11 @@ class SimulatorAgent(Agent):
         self.web.add_get(
             "/download/json/", self.download_events_json_controller, None, raw=True
         )
+
+        self.web.app.router.add_get("/api/simulation", self.api_simulation_controller)
+        self.web.app.router.add_get("/api/agents", self.api_agents_controller)
+        self.web.app.router.add_get("/api/agents/{agent_id}", self.api_agent_controller)
+        self.web.app.router.add_post("/api/routes", self.api_routes_controller)
 
         self.web.app.router.add_static("/assets", str(self.template_path / "assets"))
 
@@ -150,11 +254,18 @@ class SimulatorAgent(Agent):
             )
         )
 
-        await self.create_directory_agent(
-            name=self.config.directory_name, password=self.config.directory_password
-        )
-
-        await self.load_scenario()
+        try:
+            await self.create_directory_agent(
+                name=self.config.directory_name, password=self.config.directory_password
+            )
+            await self.load_scenario()
+        except SimulationError as e:
+            self.fail(str(e))
+        except Exception as e:
+            logger.exception("Error loading the scenario")
+            self.fail("error loading the scenario: {}".format(describe_error(e)))
+        else:
+            self.set_state(READY)
 
         # Comunication template
         template = Template()
@@ -167,10 +278,79 @@ class SimulatorAgent(Agent):
         """
         Load the information from the preloaded scenario through the SimfleetConfig class
         """
-        managers = []
-
         logger.info("Loading scenario...")
-        for manager in self.config["fleets"]:
+        self.check_agent_names()
+
+        # Fleet managers are started before the other agents, which register with them.
+        managers = await self.create_agents(
+            "fleet manager", self.config["fleets"], self.async_create_agents_batch_fleetmanager
+        )
+        await asyncio.gather(*managers)
+
+        all_agents = []
+        try:
+            for category, agents, create_batch in (
+                ("station", self.config["stations"], self.async_create_agents_batch_station),
+                ("stop", self.config["stops"], self.async_create_agents_batch_stop),
+                ("transport", self.config["transports"], self.async_create_agents_batch_transport),
+                ("vehicle", self.config["vehicles"], self.async_create_agents_batch_vehicle),
+                ("customer", self.config["customers"], self.async_create_agents_batch_customer),
+            ):
+                all_agents += await self.create_agents(category, agents, create_batch)
+        except SimulationError:
+            for coro in all_agents:
+                coro.close()
+            raise
+
+        await self.gather_batch(all_agents)
+
+    def check_agent_names(self):
+        """
+        Checks that no two agents of the scenario have the same name (their XMPP accounts would be the same).
+
+        Raises:
+            SimulationError: if a name is repeated.
+        """
+        names = set()
+        for key in ("fleets", "stations", "stops", "transports", "vehicles", "customers"):
+            for agent in self.config[key]:
+                name = agent.get("id") if key == "stops" else agent.get("name")
+                if name is None:
+                    continue
+                if name in names:
+                    raise SimulationError('two agents have the same name "{}"'.format(name))
+                names.add(name)
+
+    async def create_agents(self, category, agents, create_batch):
+        """
+        Creates the agents of a category one by one, so an error names the agent that caused it.
+
+        Args:
+            category (str): category of the agents, for the error message.
+            agents (list): the agents defined in the scenario.
+            create_batch: the method that creates a batch of agents of this category.
+
+        Returns:
+            list: the coroutines that start the agents.
+
+        Raises:
+            SimulationError: if an agent cannot be created.
+        """
+        coros = []
+        for agent in agents:
+            try:
+                coros += await create_batch([agent])
+            except Exception as e:
+                for coro in coros:
+                    coro.close()
+                raise SimulationError(
+                    '{} "{}": {}'.format(category, agent.get("name"), describe_error(e))
+                ) from e
+        return coros
+
+    async def async_create_agents_batch_fleetmanager(self, agents: list) -> List:
+        coros = []
+        for manager in agents:
             name = manager["name"]
             password = (
                 manager["password"]
@@ -189,47 +369,8 @@ class SimulatorAgent(Agent):
             )
 
             self.set_icon(agent, icon, default=fleet_type)
-            managers.append(agent.start())
-        await asyncio.gather(*managers)
-
-        while len(self.manager_agents) < self.config.num_managers:
-            time.sleep(0.1)
-
-
-        all_agents = []
-        try:
-            all_agents += await self.async_create_agents_batch_station(
-                self.config["stations"]
-            )
-        except Exception as e:
-            logger.exception("EXCEPTION creating Station agents batch {}".format(e))
-        try:
-            all_agents += await self.async_create_agents_batch_stop(
-                self.config["stops"]
-            )
-        except Exception as e:
-            logger.exception("EXCEPTION creating Stop agents batch {}".format(e))
-        try:
-            all_agents += await self.async_create_agents_batch_transport(
-                self.config["transports"]
-            )
-        except Exception as e:
-            logger.exception("EXCEPTION creating Transport agents batch {}".format(e))
-        try:
-            all_agents += await self.async_create_agents_batch_vehicle(
-                self.config["vehicles"]
-            )
-        except Exception as e:
-            logger.exception("EXCEPTION creating Vehicles agents batch {}".format(e))
-        try:
-            all_agents += await self.async_create_agents_batch_customer(
-                self.config["customers"]
-            )
-        except Exception as e:
-            logger.exception("EXCEPTION creating Customer agents batch {}".format(e))
-
-        assert all([asyncio.iscoroutine(x) for x in all_agents])
-        await self.gather_batch(all_agents)
+            coros.append(self.async_start_agent(agent))
+        return coros
 
     async def gather_batch(self, all_coroutines):
         agents_batch = 40
@@ -247,7 +388,13 @@ class SimulatorAgent(Agent):
             current_coros = all_coroutines[current_index : current_index + iteration]
             current_index += iteration
             await asyncio.sleep(0.1)
-            await asyncio.gather(*current_coros)
+            try:
+                await asyncio.gather(*current_coros)
+            except Exception:
+                # The agents of the next batches are not started.
+                for coro in all_coroutines[current_index:]:
+                    coro.close()
+                raise
         logger.success("All agents gathered")
 
     async def async_create_agents_batch_transport(self, agents: list) -> List:
@@ -304,7 +451,7 @@ class SimulatorAgent(Agent):
                     self.delayed_launch_agents[delay] = []
                 self.delayed_launch_agents[delay].append(agent)
             else:
-                coros.append(agent.start())
+                coros.append(self.async_start_agent(agent))
         return coros
 
     async def async_create_agents_batch_customer(self, agents: list) -> List:
@@ -360,7 +507,7 @@ class SimulatorAgent(Agent):
                     self.delayed_launch_agents[delay] = []
                 self.delayed_launch_agents[delay].append(agent)
             else:
-                coros.append(agent.start())
+                coros.append(self.async_start_agent(agent))
         return coros
 
     async def async_create_agents_batch_station(self, agents: list) -> List:
@@ -390,7 +537,7 @@ class SimulatorAgent(Agent):
             )
             self.set_icon(agent, icon, default="electric_station")
 
-            coros.append(agent.start())
+            coros.append(self.async_start_agent(agent))
         return coros
 
     async def async_create_agents_batch_stop(self, agents: list) -> List:
@@ -433,7 +580,7 @@ class SimulatorAgent(Agent):
 
             self.set_icon(agent, icon, default="solar_station")
 
-            coros.append(agent.start())
+            coros.append(self.async_start_agent(agent))
         return coros
 
     async def async_create_agents_batch_vehicle(self, agents: list) -> List:
@@ -480,13 +627,36 @@ class SimulatorAgent(Agent):
                     self.delayed_launch_agents[delay] = []
                 self.delayed_launch_agents[delay].append(agent)
             else:
-                coros.append(agent.start())
+                coros.append(self.async_start_agent(agent))
         return coros
 
     def load_icons(self, filename):
         with filename.open() as f:
             logger.info("Reading icons {}".format(filename))
             self._icons = json.load(f)
+        # Names of the icons for the web interface: "<fleet type>:<position>", e.g. "taxi:3"
+        for fleet_type, icons in self._icons.items():
+            for position, icon in enumerate(icons):
+                self.icon_names.setdefault(icon, "{}:{}".format(fleet_type, position))
+
+    def get_icon_key(self, icon):
+        """
+        Returns the key of an icon for the web interface, which receives each icon only once.
+
+        Args:
+            icon (str): the icon, as a data URI.
+
+        Returns:
+            str: the key of the icon ("taxi:3", or "custom:1" for an icon given in the scenario), or None.
+        """
+        if not icon:
+            return None
+        key = self.icon_keys.get(icon)
+        if key is None:
+            key = self.icon_names.get(icon) or "custom:{}".format(len(self.icon_keys))
+            self.icon_keys[icon] = key
+            self.icon_catalog[key] = icon
+        return key
 
     def assigning_fleet_icon(self, fleet_type, default=None):
         if fleet_type not in self._icons:
@@ -514,13 +684,13 @@ class SimulatorAgent(Agent):
     def is_simulation_finished(self):
         """
         Checks if the simulation is finished.
-        A simulation is finished when it has been stopped (Stop button) or when the
-        maximum simulation time has been reached.
+        A simulation is finished when it has been stopped (Stop button), when it has
+        failed or when the maximum simulation time has been reached.
 
         Returns:
             bool: whether the simulation is finished or not.
         """
-        if self.stopped:
+        if self.stopped or self.simulation_state == FAILED:
             return True
         if self.config.max_time is None:
             return False
@@ -537,8 +707,16 @@ class SimulatorAgent(Agent):
 
     def run(self):
         """
-        Starts the simulation
+        Starts the simulation. It is only accepted in the READY state.
+
+        Returns:
+            bool: whether the simulation is starting or not.
         """
+        if self.simulation_state != READY or self.run_requested:
+            state = "already starting" if self.simulation_state == READY else self.simulation_state
+            logger.warning("Run ignored: the simulation is {}".format(state))
+            return False
+        self.run_requested = True
 
         class RunBehaviour(OneShotBehaviour):
             async def run(self):
@@ -561,6 +739,9 @@ class SimulatorAgent(Agent):
                         #    await asyncio.sleep(0.5)
 
                         while not all(agent.is_ready() for agent in all_agents):
+                            if self.agent.stopped:
+                                logger.info("Run cancelled: the simulation was stopped")
+                                return
                             not_ready_agents = [agent.name for agent in all_agents if not agent.is_ready()]
                             logger.debug(
                                 "Waiting for agents to be ready: {}".format(
@@ -631,6 +812,8 @@ class SimulatorAgent(Agent):
 
                     self.agent.simulation_running = True
                     self.agent.simulation_init_time = time.time()
+                    self.agent.run_at = datetime.now()
+                    self.agent.set_state(RUNNING)
 
                     for delay in self.agent.delayed_launch_agents:
                         agents = self.agent.delayed_launch_agents[delay]
@@ -644,6 +827,20 @@ class SimulatorAgent(Agent):
                     logger.success("Simulation started.")
 
         self.add_behaviour(RunBehaviour())
+        return True
+
+    def request_stop(self):
+        """
+        Asks the simulation to stop. It is only accepted in the READY and RUNNING states.
+
+        Returns:
+            bool: whether the simulation is stopping or not.
+        """
+        if self.simulation_state not in (READY, RUNNING):
+            logger.warning("Stop ignored: the simulation is {}".format(self.simulation_state))
+            return False
+        self.stopped = True
+        return True
 
     async def stop(self):
         """
@@ -651,10 +848,17 @@ class SimulatorAgent(Agent):
         Tasks done when a simulation is stopped:
         #. Stop participant agents.
         #. Print stats.
+        #. Write the results.
         #. Stop fleetmanager agent.
         """
+        reason = None
+        if self.simulation_state != FAILED:
+            reason = self.finish_reason()
+            self.set_state(STOPPING, reason)
+
         self.simulation_time = self.get_simulation_time()
-        await self.directory_agent.stop()
+        if self.directory_agent:
+            await self.directory_agent.stop()
 
         logger.info("Stopping simulation...")
 
@@ -666,7 +870,17 @@ class SimulatorAgent(Agent):
 
         await asyncio.gather(*coroutines)
 
-        await self.generate_metrics()
+        if self.simulation_state != FAILED:
+            try:
+                await self.generate_metrics()
+            except Exception as e:
+                logger.exception("Error generating the metrics")
+                self.fail("error generating the metrics: {}".format(describe_error(e)))
+
+        self.finished_at = datetime.now()
+        if self.simulation_state != FAILED:
+            self.set_state(FINISHED, reason)
+        self.save_results()
 
         await super().stop()
 
@@ -678,10 +892,67 @@ class SimulatorAgent(Agent):
 
         # Create a instance
         statistics = statistics()
+        if self.results_dir and hasattr(statistics, "output_dir"):
+            statistics.output_dir = self.results_dir
 
         the_log = self.events_log
 
         statistics.run(events_log=the_log)
+
+    def save_results(self):
+        """
+        Writes the results of the run in its folder: run.json and, if the simulation did not fail, events.json.
+        The metrics are written by ``generate_metrics``, and config.json and simulation.log when the run starts.
+        """
+        if not self.results_dir:
+            return
+        try:
+            if self.simulation_state != FAILED:
+                events = self.events_log.all_events() if self.events_log else []
+                write_json(self.results_dir / "events.json", events)
+            write_json(self.results_dir / "run.json", self.get_run_summary())
+            logger.info("Results saved in {}".format(self.results_dir))
+        except OSError as e:
+            logger.error("The results could not be saved in {}: {}".format(self.results_dir, e))
+
+    def get_run_summary(self):
+        """
+        Returns the summary of the run written in run.json.
+
+        Returns:
+            dict: state, reason, times, number of agents by category, versions and XMPP mode.
+        """
+        def iso(moment):
+            return moment.isoformat(timespec="seconds") if moment else None
+
+        return {
+            "simulation_name": self.config.simulation_name,
+            "state": self.simulation_state,
+            "reason": self.simulation_reason,
+            "message": self.simulation_message,
+            "started_at": iso(self.started_at),
+            "run_at": iso(self.run_at),
+            "finished_at": iso(self.finished_at),
+            "simulated_time": round(self.simulation_time or 0.0, 2),
+            "max_time": self.config.max_time,
+            "agents": {
+                category: len(agents) for category, agents in self.agent_categories()
+            },
+            "xmpp": self.xmpp_mode,
+            "host": self.config.host,
+            "route_host": self.route_host,
+            "command": " ".join(sys.argv),
+            "versions": get_versions(),
+        }
+
+    def save_config(self):
+        """
+        Writes in config.json the configuration used, with the values applied and the passwords hidden.
+        """
+        if self.results_dir:
+            write_json(
+                self.results_dir / "config.json", json.loads(str(self.config))
+            )
 
     def generate_all_events(self):
 
@@ -998,27 +1269,204 @@ class SimulatorAgent(Agent):
             "totaltime": "{0:.2f}".format(totaltime if totaltime is not None else 0.0),
             "finished": self.is_simulation_finished(),
             "is_running": self.simulation_running,
+            "state": self.simulation_state,
         }
 
     async def run_controller(self, request):
         """
-        Web controller that starts the simulator.
+        Web controller that starts the simulator. It is only accepted in the READY state.
 
         Returns:
-            dict: no template is returned since this is an AJAX controller, an empty data dict is returned
+            dict: no template is returned since this is an AJAX controller, the status of the request and the state
         """
-        self.run()
-        return {"status": "ok"}
+        if self.run():
+            return {"status": "ok", "state": self.simulation_state}
+        return {"status": "rejected", "state": self.simulation_state}
 
     async def stop_agents_controller(self, request):
         """
-        Web controller that stops all the customer and transport agents.
+        Web controller that stops the simulation. It is only accepted in the READY and RUNNING states.
 
         Returns:
-            dict: no template is returned since this is an AJAX controller, a dict with status=done
+            dict: no template is returned since this is an AJAX controller, the status of the request and the state
         """
-        self.stopped = True
-        return {"status": "done"}
+        if self.request_stop():
+            return {"status": "done", "state": self.simulation_state}
+        return {"status": "rejected", "state": self.simulation_state}
+
+    def agent_categories(self):
+        """
+        Returns the agents of the simulation by category.
+
+        Returns:
+            tuple: pairs (category, dict of agents): manager, station, stop, transport, vehicle and customer.
+        """
+        return (
+            ("manager", self.manager_agents),
+            ("station", self.station_agents),
+            ("stop", self.bus_stop_agents),
+            ("transport", self.transport_agents),
+            ("vehicle", self.vehicle_agents),
+            ("customer", self.customer_agents),
+        )
+
+    def find_agent(self, agent_id):
+        """
+        Finds an agent by its name.
+
+        Returns:
+            tuple: (category, agent), or (None, None) if it does not exist.
+        """
+        for category, agents in self.agent_categories():
+            if agent_id in agents:
+                return category, agents[agent_id]
+        return None, None
+
+    def get_agent_icon(self, agent):
+        """Returns the key of the icon of an agent (fleet managers keep it as ``fleet_icon``)."""
+        icon = getattr(agent, "icon", None) or getattr(agent, "fleet_icon", None)
+        return self.get_icon_key(icon)
+
+    def to_compact_json(self, category, agent):
+        """
+        Returns the data of an agent that the web interface needs to draw it (about 110 bytes).
+
+        Example::
+
+            {"id": "taxi_003", "category": "transport", "status": "TRANSPORT_MOVING_TO_CUSTOMER",
+             "phase": "moving", "position": [39.4702, -0.3768], "icon": "taxi:3"}
+        """
+        position = agent.get("current_pos")
+        if position:
+            position = [round(float(coord), 6) for coord in position]
+        return {
+            "id": agent.name,
+            "category": category,
+            "status": agent.status,
+            "phase": get_phase(agent.status),
+            "position": position or None,
+            "icon": self.get_agent_icon(agent),
+        }
+
+    def get_state_json(self):
+        """
+        Returns the state of the simulation for the web interface.
+        """
+        return {
+            "state": self.simulation_state,
+            "reason": self.simulation_reason,
+            "message": self.simulation_message,
+            "starting": self.run_requested and self.simulation_state == READY,
+            "time": round(self.get_simulation_time() or 0.0, 1),
+            "max_time": self.config.max_time,
+        }
+
+    @staticmethod
+    def json_response(data, status=200):
+        """
+        Returns a JSON response compressed with gzip when the browser accepts it.
+        """
+        response = aioweb.json_response(
+            data, status=status, dumps=lambda d: json.dumps(d, separators=(",", ":"), default=str)
+        )
+        response.enable_compression()
+        return response
+
+    async def api_simulation_controller(self, request):
+        """
+        Web controller with the data that the web interface needs once: name, map centre and zoom,
+        and the icons used by the agents.
+        """
+        for _, agents in self.agent_categories():
+            for agent in list(agents.values()):
+                self.get_agent_icon(agent)
+        data = {
+            "name": self.config.simulation_name,
+            "center": self.config.coords[0],
+            "zoom": self.config.zoom,
+            "max_time": self.config.max_time,
+            "icons": self.icon_catalog,
+            "icons_count": len(self.icon_catalog),
+        }
+        data.update(self.get_state_json())
+        return self.json_response(data)
+
+    async def api_agents_controller(self, request):
+        """
+        Web controller with the state of the simulation and the compact list of agents.
+        Transports, vehicles and customers with a delayed start are listed once they are launched.
+        ``icons_count`` grows when an agent uses an icon that was not sent before: the web interface
+        then asks ``/api/simulation`` again.
+        """
+        agents = [
+            self.to_compact_json(category, agent)
+            for category, category_agents in self.agent_categories()
+            for agent in list(category_agents.values())
+            if agent.is_launched
+        ]
+        data = self.get_state_json()
+        data["icons_count"] = len(self.icon_catalog)
+        data["agents"] = agents
+        return self.json_response(data)
+
+    async def api_agent_controller(self, request):
+        """
+        Web controller with the details of one agent: its data (``to_json``), class, strategy and fleet type.
+        """
+        agent_id = request.match_info["agent_id"]
+        category, agent = self.find_agent(agent_id)
+        if agent is None:
+            return self.json_response({"error": 'agent "{}" not found'.format(agent_id)}, status=404)
+        try:
+            data = agent.to_json()
+        except Exception as e:
+            logger.warning("Agent[{}]: to_json failed: {}".format(agent_id, e))
+            data = {"status": agent.status}
+        strategy = getattr(agent, "strategy", None)
+        data.update({
+            "id": agent.name,
+            "label": getattr(agent, "agent_id", None),
+            "category": category,
+            "phase": get_phase(agent.status),
+            "class": type(agent).__name__,
+            "strategy": getattr(strategy, "__name__", None),
+            "fleet_type": getattr(agent, "fleet_type", None),
+            "icon": self.get_agent_icon(agent),
+        })
+        return self.json_response(data)
+
+    @staticmethod
+    def route_signature(path):
+        """Returns a short text that changes when the route of an agent changes."""
+        if not path:
+            return ""
+        text = "{}:{}:{}".format(len(path), path[0], path[-1])
+        return format(zlib.crc32(text.encode()), "x")
+
+    async def api_routes_controller(self, request):
+        """
+        Web controller with the routes of the agents shown on the map (at most 300).
+        It receives ``{"ids": [...], "known": {id: signature}}`` and only returns the routes
+        that changed: ``{"routes": {id: {"signature": ..., "path": [[lat, lon], ...] or null}}}``.
+        """
+        try:
+            body = await request.json()
+            ids = list(body.get("ids", []))[:MAX_ROUTES]
+            known = body.get("known", {})
+        except (ValueError, AttributeError, TypeError):
+            return self.json_response({"error": "invalid request"}, status=400)
+        routes = {}
+        for agent_id in ids:
+            _, agent = self.find_agent(agent_id)
+            path = agent.get("path") if agent is not None else None
+            signature = self.route_signature(path)
+            if known.get(agent_id) == signature:
+                continue
+            routes[agent_id] = {
+                "signature": signature,
+                "path": [[round(lat, 5), round(lon, 5)] for lat, lon in path] if path else None,
+            }
+        return self.json_response({"routes": routes})
 
     async def download_events_json_controller(self, request):
         """
@@ -1115,7 +1563,18 @@ class SimulatorAgent(Agent):
         return coroutines
 
     async def async_start_agent(self, agent):
-        await agent.start()
+        """
+        Starts an agent.
+
+        Raises:
+            SimulationError: if the agent cannot start (for example, it cannot connect to the XMPP server).
+        """
+        try:
+            await agent.start()
+        except Exception as e:
+            raise SimulationError(
+                'agent "{}" could not start: {}'.format(agent.name, describe_error(e))
+            ) from e
 
     async def create_directory_agent(self, name, password):
         agent = DirectoryFactory.create_agent(

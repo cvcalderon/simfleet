@@ -2,8 +2,8 @@
 General geospatial and numeric helpers used across SimFleet.
 
 The module provides scenario geocoding, random routable-position generation,
-geographic distance comparisons, speed conversion, and movement-related
-exceptions.
+geographic distance comparisons, speed conversion, movement-related
+exceptions, and the results folder of a simulation run.
 
 Coordinates used by SimFleet helpers follow ``[latitude, longitude]`` order
 unless an external service explicitly requires another representation.
@@ -11,7 +11,13 @@ unless an external service explicitly requires another representation.
 
 import json
 import os
+import platform
 import random
+import re
+from datetime import datetime
+from importlib.metadata import version, PackageNotFoundError
+from pathlib import Path
+
 import requests
 
 from geopy.distance import geodesic as vincenty
@@ -205,3 +211,60 @@ class AlreadyInDestination(Exception):
 
     pass
 
+
+def create_run_dir(results_dir, simulation_name):
+    """
+    Creates the folder of a new simulation run, ``<results_dir>/<name>_<date>/``.
+    If the folder already exists, a suffix (_2, _3, ...) is added.
+
+    Args:
+        results_dir (str): base folder of the results.
+        simulation_name (str): name of the simulation (may be None).
+
+    Returns:
+        Path: the folder created.
+    """
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", simulation_name or "").strip("_.")
+    name = name or "simulation"
+    path = Path(results_dir) / "{}_{}".format(name, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    candidate = path
+    number = 2
+    while True:
+        try:
+            candidate.mkdir()
+            return candidate
+        except FileExistsError:
+            candidate = Path("{}_{}".format(path, number))
+            number += 1
+
+
+def write_json(path, data):
+    """
+    Writes data in a JSON file (UTF-8, indented).
+
+    Args:
+        path (Path): file to write.
+        data: JSON-serializable data. Values that are not serializable are written as text.
+    """
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, default=str)
+
+
+def get_versions():
+    """
+    Returns the versions of SimFleet, SPADE and Python, and the platform.
+
+    Returns:
+        dict: the versions.
+    """
+    import simfleet
+
+    versions = {"simfleet": simfleet.__version__}
+    try:
+        versions["spade"] = version("spade")
+    except PackageNotFoundError:
+        versions["spade"] = None
+    versions["python"] = platform.python_version()
+    versions["platform"] = platform.platform()
+    return versions

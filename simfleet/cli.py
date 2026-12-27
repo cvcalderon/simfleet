@@ -12,7 +12,8 @@ import click
 from loguru import logger
 
 from simfleet.config import settings
-from simfleet.simulator import SimulatorAgent
+from simfleet.simulator import SimulatorAgent, FAILED
+from simfleet.utils.helpers import create_run_dir, write_json
 
 
 @click.command()
@@ -31,12 +32,18 @@ from simfleet.simulator import SimulatorAgent
 )
 @click.option("-c", "--config", help="Filename of JSON file with initial config.")
 @click.option(
+    "--results-dir",
+    default="runs",
+    show_default=True,
+    help="Folder where each run saves its results, in a subfolder <name>_<date>.",
+)
+@click.option(
     "-v",
     "--verbose",
     count=True,
     help="Show verbose debug level: -v level 1, -vv level 2, -vvv level 3, -vvvv level 4",
 )
-def main(name, output, max_time, autorun, config, verbose):
+def main(name, output, max_time, autorun, config, results_dir, verbose):
     """
     Console script for SimFleet.
     """
@@ -59,13 +66,38 @@ def main(name, output, max_time, autorun, config, verbose):
     else:
         logging.getLogger("slixmpp").setLevel(logging.WARNING)
 
-    simfleet_config = settings.SimfleetConfig(config, name, max_time, verbose)
+    try:
+        simfleet_config = settings.SimfleetConfig(config, name, max_time, verbose)
+    except Exception as e:
+        logger.error("The configuration could not be loaded: {}".format(e))
+        sys.exit(1)
+
+    try:
+        run_dir = create_run_dir(results_dir, simfleet_config.simulation_name)
+    except OSError as e:
+        logger.error("The results folder could not be created in {}: {}".format(results_dir, e))
+        sys.exit(1)
+    logger.add(str(run_dir / "simulation.log"), level="INFO", encoding="utf-8")
+    logger.info("Results folder: {}".format(run_dir))
 
     simulator_name = "simulator_{}@{}".format(
         simfleet_config.simulation_name, simfleet_config.host
     )
 
-    simulator = SimulatorAgent(config=simfleet_config, agentjid=simulator_name, password=simfleet_config.simulation_password)   
+    try:
+        simulator = SimulatorAgent(
+            config=simfleet_config,
+            agentjid=simulator_name,
+            password=simfleet_config.simulation_password,
+            results_dir=run_dir,
+        )
+        simulator.save_config()
+    except Exception as e:
+        logger.error("The simulation could not be created: {}".format(e))
+        write_json(
+            run_dir / "run.json", {"state": FAILED, "message": str(e)}
+        )
+        sys.exit(1)
 
     async def run_simulation():
         loop = asyncio.get_running_loop()
@@ -81,16 +113,21 @@ def main(name, output, max_time, autorun, config, verbose):
             while not simulator.is_simulation_finished() and not stop_event.is_set():
                 await asyncio.sleep(0.5)
 
+            if stop_event.is_set():
+                simulator.stopped = True
+
             await simulator.stop()
 
-            if output:
+            if output and simulator.simulation_state != FAILED:
                 await simulator.write_file(output)
 
-            sys.exit(0)
-
-        except Exception:
+        except Exception as e:
             logger.exception("The simulation failed")
+            simulator.fail(str(e))
+            simulator.save_results()
             sys.exit(1)
+
+        sys.exit(1 if simulator.simulation_state == FAILED else 0)
 
     spade.run(run_simulation())
 
