@@ -97,7 +97,7 @@ class SimulatorAgent(Agent):
     def __init__(self, config, agentjid, password, results_dir=None):
         self.config = config
 
-        super().__init__(jid=agentjid, password=password)
+        super().__init__(jid=agentjid, password=password, port=config.xmpp_port)
 
         # State of the simulation: LOADING, READY, RUNNING, STOPPING, FINISHED or FAILED
         self.simulation_state = None
@@ -851,6 +851,12 @@ class SimulatorAgent(Agent):
         #. Write the results.
         #. Stop fleetmanager agent.
         """
+        if self.simulation_state == LOADING:
+            # SPADE stops the simulator when it cannot start (e.g. no XMPP server): only clean up.
+            # The caller marks the simulation as FAILED with the cause.
+            await super().stop()
+            return
+
         reason = None
         if self.simulation_state != FAILED:
             reason = self.finish_reason()
@@ -940,6 +946,7 @@ class SimulatorAgent(Agent):
             },
             "xmpp": self.xmpp_mode,
             "host": self.config.host,
+            "xmpp_port": self.config.xmpp_port,
             "route_host": self.route_host,
             "command": " ".join(sys.argv),
             "versions": get_versions(),
@@ -1583,6 +1590,7 @@ class SimulatorAgent(Agent):
             password=password,
             default_strategy=self.default_strategies["directory"],
         )
+        agent.xmpp_port = self.config.xmpp_port
         self.set_directory(agent)
         agent.run_strategy()
         await agent.start()
@@ -1601,6 +1609,7 @@ class SimulatorAgent(Agent):
             fleet_type=fleet_type,
             optional=optional
         )
+        agent.xmpp_port = self.config.xmpp_port
         if self.simulation_running:
             agent.run_strategy()
 
@@ -1650,6 +1659,7 @@ class SimulatorAgent(Agent):
             registration=registration,
             route_profile=route_profile,
         )
+        agent.xmpp_port = self.config.xmpp_port
 
         if self.simulation_running:
             agent.run_strategy()
@@ -1697,6 +1707,7 @@ class SimulatorAgent(Agent):
             route_profile = route_profile,
             destinations=destinations,
         )
+        agent.xmpp_port = self.config.xmpp_port
 
         if self.simulation_running:
             agent.run_strategy()
@@ -1728,6 +1739,7 @@ class SimulatorAgent(Agent):
             services=services,
             registration=registration,
         )
+        agent.xmpp_port = self.config.xmpp_port
         if self.simulation_running:
             agent.run_strategy()
 
@@ -1768,6 +1780,7 @@ class SimulatorAgent(Agent):
             registration=registration,
             route_profile=route_profile,
         )
+        agent.xmpp_port = self.config.xmpp_port
 
         if self.simulation_running:
             agent.run_strategy()
@@ -1818,6 +1831,7 @@ class SimulatorAgent(Agent):
             fleet_type=fleet_type,
             registration=registration,
         )
+        agent.xmpp_port = self.config.xmpp_port
 
         if self.simulation_running:
             agent.run_strategy()
