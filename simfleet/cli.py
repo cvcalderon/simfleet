@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 
 """Console script for SimFleet."""
-import errno
 import logging
-import socket
 import sys
 import spade
 import asyncio
@@ -16,7 +14,7 @@ from spade.agent import AuthenticationFailure, DisconnectedException
 
 from simfleet.config import settings
 from simfleet.simulator import SimulatorAgent, FAILED
-from simfleet.utils.helpers import create_run_dir, write_json
+from simfleet.utils.helpers import create_run_dir, start_xmpp_server, stop_xmpp_server, write_json
 
 # Hosts accepted by --xmpp embedded: the agents connect to the machine of their domain
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -25,8 +23,6 @@ LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 def configure_logging(verbose, run_dir=None):
     """
     Configures the log: the console and, once the results folder exists, its simulation.log.
-    The embedded XMPP server of SPADE removes the log handlers when it starts, so this is
-    called again then.
 
     Args:
         verbose (int): verbosity level (DEBUG in the console from 1).
@@ -36,17 +32,6 @@ def configure_logging(verbose, run_dir=None):
     logger.add(sys.stderr, level="DEBUG" if verbose > 0 else "INFO")
     if run_dir:
         logger.add(str(run_dir / "simulation.log"), level="INFO", encoding="utf-8")
-
-
-def find_free_port(host):
-    """
-    Returns a free TCP port of a host. The embedded XMPP server needs a server-to-server
-    port that SimFleet does not use; a free one avoids a clash with another server
-    (e.g. Prosody listens on 5269).
-    """
-    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
 
 
 def xmpp_error_message(error, host, port):
@@ -167,8 +152,7 @@ def main(name, output, max_time, autorun, config, results_dir, xmpp, verbose):
 
     async def run_simulation():
         if xmpp == "embedded":
-            configure_logging(verbose, run_dir)  # SPADE removed the handlers
-            logger.info("XMPP server: embedded (SPADE) at {}:{}".format(host, port))
+            logger.info("XMPP server: embedded (SPADE) at {}:{}, log in xmpp.log".format(host, port))
         else:
             logger.info("XMPP server: external at {}:{}".format(host, port))
         loop = asyncio.get_running_loop()
@@ -209,22 +193,19 @@ def main(name, output, max_time, autorun, config, results_dir, xmpp, verbose):
         spade.run(run_simulation())
         return
 
-    options = {"host": host, "client_port": port, "server_port": find_free_port(host)}
     try:
-        spade.run(run_simulation(), embedded_xmpp_server=True, xmpp_server_options=options)
-    except (OSError, RuntimeError) as e:
-        configure_logging(verbose, run_dir)
-        if isinstance(e, OSError) and e.errno == errno.EADDRINUSE:
-            reason = "the port {} is already in use".format(port)
-        else:
-            reason = str(e)
-        message = (
+        server = start_xmpp_server(host, port, run_dir / "xmpp.log")
+    except RuntimeError as e:
+        simulator.fail(
             "The embedded XMPP server could not start at {}:{}: {}. If another XMPP server is "
-            'running, stop it or change "xmpp_port" in the scenario.'.format(host, port, reason)
+            'running, stop it or change "xmpp_port" in the scenario.'.format(host, port, e)
         )
-        simulator.fail(message)
         simulator.save_results()
         sys.exit(1)
+    try:
+        spade.run(run_simulation())
+    finally:
+        stop_xmpp_server(server)
 
 
 if __name__ == "__main__":

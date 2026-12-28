@@ -3,22 +3,32 @@ General geospatial and numeric helpers used across SimFleet.
 
 The module provides scenario geocoding, random routable-position generation,
 geographic distance comparisons, speed conversion, movement-related
-exceptions, and the results folder of a simulation run.
+exceptions, the results folder of a simulation run, and the embedded XMPP server
+(SPADE's server in a process of its own).
 
 Coordinates used by SimFleet helpers follow ``[latitude, longitude]`` order
 unless an external service explicitly requires another representation.
 """
 
+import asyncio
 import json
+import multiprocessing
 import os
 import platform
 import random
 import re
+import signal
+import socket
+import threading
+import time
 from datetime import datetime
 from importlib.metadata import version, PackageNotFoundError
+from multiprocessing.connection import wait
 from pathlib import Path
 
 import requests
+import spade
+from loguru import logger
 
 from geopy.distance import geodesic as vincenty
 from geopy.geocoders import Nominatim
@@ -271,3 +281,89 @@ def get_versions():
     versions["python"] = platform.python_version()
     versions["platform"] = platform.platform()
     return versions
+
+
+# Seconds the embedded XMPP server has to start (the first time it creates its certificates)
+XMPP_START_TIMEOUT = 60
+# The server process starts from scratch on every system (Windows and macOS do so anyway)
+PROCESSES = multiprocessing.get_context("spawn")
+
+
+def find_free_port(host):
+    """
+    Returns a free TCP port of a host. The embedded XMPP server needs a server-to-server
+    port that SimFleet does not use; a free one avoids a clash with another server
+    (e.g. Prosody listens on 5269).
+    """
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
+
+
+def run_xmpp_server(options, ready, stop, log_path):
+    """
+    Process of the embedded XMPP server: SPADE's server, until SimFleet sets ``stop`` or ends.
+
+    Args:
+        options (dict): ``xmpp_server_options`` of ``spade.run`` (host, client_port, server_port).
+        ready (multiprocessing.Event): set when the server accepts connections.
+        stop (multiprocessing.Event): set by SimFleet to stop the server.
+        log_path (str): file for the messages of the server.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is for SimFleet, which then sets stop
+    # if SimFleet ends without setting stop (killed, terminal closed), the server stops too
+    parent = multiprocessing.parent_process()
+    threading.Thread(target=lambda: (wait([parent.sentinel]), stop.set()), daemon=True).start()
+
+    async def serve():
+        logger.add(log_path, level="INFO", encoding="utf-8")  # SPADE silences its server
+        ready.set()
+        await asyncio.to_thread(stop.wait)
+
+    spade.run(serve(), embedded_xmpp_server=True, xmpp_server_options=options)
+
+
+def start_xmpp_server(host, port, log_path):
+    """
+    Starts SPADE's XMPP server in a process of its own, so that it does not share the
+    event loop (and the CPU) with the agents.
+
+    Args:
+        host (str): XMPP domain of the scenario (local).
+        port (int): XMPP port of the scenario.
+        log_path (Path): file for the messages of the server.
+
+    Returns:
+        tuple: the process and the event that stops it (for ``stop_xmpp_server``).
+
+    Raises:
+        RuntimeError: if the port is in use or the server does not start.
+    """
+    try:
+        socket.create_connection((host, port), timeout=1).close()
+    except OSError:
+        pass  # nothing listens there: the port is free
+    else:
+        raise RuntimeError("the port {} is already in use".format(port))
+    options = {"host": host, "client_port": port, "server_port": find_free_port(host)}
+    ready, stop = PROCESSES.Event(), PROCESSES.Event()
+    process = PROCESSES.Process(
+        target=run_xmpp_server, args=(options, ready, stop, str(log_path)), name="xmpp-server"
+    )
+    process.start()
+    deadline = time.monotonic() + XMPP_START_TIMEOUT
+    while not ready.wait(0.2):
+        if not process.is_alive() or time.monotonic() > deadline:
+            stop_xmpp_server((process, stop))
+            raise RuntimeError("it did not start in {} s".format(XMPP_START_TIMEOUT))
+    return process, stop
+
+
+def stop_xmpp_server(server):
+    """Stops the embedded XMPP server started by ``start_xmpp_server``."""
+    process, stop = server
+    stop.set()
+    process.join(10)
+    if process.is_alive():
+        process.terminate()
+        process.join(5)
