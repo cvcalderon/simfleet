@@ -227,8 +227,6 @@ class SimulatorAgent(Agent):
     async def setup(self):
         logger.info("Simulator agent running")
         self.web.add_get("/app", self.index_controller, "index.html")
-        self.web.add_get("/init", self.init_controller, None)
-        self.web.add_get("/entities", self.entities_controller, None)
         self.web.add_get("/run", self.run_controller, None)
         self.web.add_get("/stop", self.stop_agents_controller, None)
 
@@ -918,8 +916,9 @@ class SimulatorAgent(Agent):
                 write_json(self.results_dir / "events.json", events)
             write_json(self.results_dir / "run.json", self.get_run_summary())
             logger.info("Results saved in {}".format(self.results_dir))
-        except OSError as e:
-            logger.error("The results could not be saved in {}: {}".format(self.results_dir, e))
+        except Exception:
+            # Writing the results never stops the simulation from finishing.
+            logger.exception("The results could not be saved in {}".format(self.results_dir))
 
     def get_run_summary(self):
         """
@@ -1087,197 +1086,13 @@ class SimulatorAgent(Agent):
 
     async def index_controller(self, request):
         """
-        Web controller that returns the index page of the simulator.
+        Web controller that returns the page of the simulator (templates/index.html), which
+        asks for its data to the /api/ routes.
 
         Returns:
-            dict: the name of the template, the data to be pre-processed in the template
+            dict: no data is needed by the template
         """
-        return {"port": self.config.http_port, "ip": self.config.http_ip}
-
-    async def init_controller(self, request):
-        return {"coords": self.config.coords[0], "zoom": self.config.zoom}
-
-    async def entities_controller(self, request):
-        """
-        Web controller that returns a dict with the entities of the simulator and their statuses.
-
-        Example of the entities returned data::
-
-            {
-                "customers": [
-                    {
-                        "status": 24,
-                        "transport": "transport2@127.0.0.1",
-                        "dest": [ 39.463356, -0.376463 ],
-                        "waiting": 3.25,
-                        "position": [ 39.460568, -0.352529 ],
-                        "id": "michaelstewart"
-                    }
-                ],
-                "transports": [
-                    {
-                        "status": 11,
-                        "customer": "michaelstewart@127.0.0.1",
-                        "assignments": 1,
-                        "path": [
-                                 [ 39.478328, -0.406712 ],
-                                 [ 39.478317, -0.406814 ],
-                                 [ 39.460568, -0.352529 ]
-                                ],
-                        "dest": [ 39.460568, -0.352529 ],
-                        "position": [ 39.468131, -0.39685 ],
-                        "speed": 327.58,
-                        "id": "transport2",
-                        "distance": "6754.60"
-                    }
-                ],
-                "stats": {
-                    "totaltime": "-1.00",
-                    "waiting": "3.25",
-                    "finished": False,
-                    "is_running": True
-                },
-                "tree": {
-                    "name": "Agents",
-                    "children": [
-                        {
-                            "count": "1",
-                            "name": "Transports",
-                            "children": [ { "status": 11, "name": " transport2", "icon": "fa-transport" } ]
-                        },
-                        {
-                            "count": "1",
-                            "name": "Customers",
-                            "children": [ { "status": 24, "name": " michaelstewart", "icon": "fa-lib" } ]
-                        }
-                    ]
-                },
-                "authenticated": False,
-                "stations": [
-                    {
-                        "status": 24,
-                        "position": [ 39.460568, -0.352529 ],
-                        "id": "michaelstewart"
-                    }
-                ],
-            }
-
-        Returns:
-            dict:  no template is returned since this is an AJAX controller, a dict with the list of transports, the list of customers, the tree view to be showed in the sidebar and the stats of the simulation.
-        """
-        result = {
-            "transports": [
-                transport.to_json()
-                for transport in self.transport_agents.values()
-                if transport.is_launched
-            ],
-            "customers": [
-                customer.to_json()
-                for customer in self.customer_agents.values()
-                if customer.is_launched
-            ],
-            "vehicles": [
-                vehicle.to_json()
-                for vehicle in self.vehicle_agents.values()
-                if vehicle.is_launched
-            ],
-            "tree": self.generate_tree(),
-            "stats": self.get_stats(),
-            "stations": [station.to_json() for station in self.station_agents.values()]
-            + [stop.to_json() for stop in self.bus_stop_agents.values()],
-            # Bus line
-            # "stops": [stop.to_json() for stop in self.bus_stop_agents.values()],
-        }
-        return result
-
-    def generate_tree(self):
-        """
-        Generates the tree view in JSON format to be showed in the sidebar.
-
-        Returns:
-            dict: a dict with all the agents in the simulator, with their name, status and icon.
-        """
-        tree = {
-            "name": "Agents",
-            "children": [
-                {
-                    "name": "Transports",
-                    "count": "{}".format(len(self.transport_agents)),
-                    "children": [
-                        {
-                            "name": " {}".format(i.name.split("@")[0]),
-                            # "status": i.status,
-                            "icon": "fa-taxi",
-                        }
-                        for i in self.transport_agents.values()
-                    ],
-                },
-                {
-                    "name": "Customers",
-                    "count": "{}".format(len(self.customer_agents)),
-                    "children": [
-                        {
-                            "name": " {}".format(i.name.split("@")[0]),
-                            # "status": i.status,
-                            "icon": "fa-lib",
-                        }
-                        for i in self.customer_agents.values()
-                    ],
-                },
-                {
-                    "name": "Vehicles",
-                    "count": "{}".format(len(self.vehicle_agents)),
-                    "children": [
-                        {
-                            "name": " {}".format(i.name.split("@")[0]),
-                            # "status": i.status,
-                            "icon": "fa-vehicle",
-                        }
-                        for i in self.vehicle_agents.values()
-                    ],
-                },
-                {
-                    "name": "Stations",
-                    "count": "{}".format(len(self.station_agents)),
-                    "children": [
-                        {
-                            "name": " {}".format(i.name.split("@")[0]),
-                            # "status": i.status,
-                            "icon": "fa-station",
-                        }
-                        for i in self.station_agents.values()
-                    ],
-                },
-            ],
-        }
-        return tree
-
-    def get_stats(self):
-        """
-        Generates the stats of the simulation in JSON format.
-
-        Examples::
-
-            {
-                "totaltime": "12.25",
-                "waiting": "3.25",
-                "finished": False,
-                "is_running": True
-            }
-
-        Returns:
-            dict: a dict with the total time, waiting time, is_running and finished values
-
-        """
-
-        totaltime = self.get_simulation_time()
-
-        return {
-            "totaltime": "{0:.2f}".format(totaltime if totaltime is not None else 0.0),
-            "finished": self.is_simulation_finished(),
-            "is_running": self.simulation_running,
-            "state": self.simulation_state,
-        }
+        return {}
 
     async def run_controller(self, request):
         """

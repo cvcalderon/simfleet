@@ -12,7 +12,7 @@ recursive-include simfleet/templates/data *
 recursive-include simfleet/templates/assets/js *
 recursive-include simfleet/templates/assets/css *
 recursive-include simfleet/templates/assets/img *
-exclude simfleet/templates/node_modules/ *
+recursive-include simfleet/templates/assets/vendor *
 
 recursive-include tests *
 recursive-exclude * __pycache__

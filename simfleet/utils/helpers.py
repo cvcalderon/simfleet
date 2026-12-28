@@ -256,15 +256,18 @@ def get_versions():
     Returns the versions of SimFleet, SPADE and Python, and the platform.
 
     Returns:
-        dict: the versions.
+        dict: the versions (None if a version cannot be read).
     """
-    import simfleet
+    versions = {}
+    for package in ("simfleet", "spade"):
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = None
+    if versions["simfleet"] is None:  # not installed (e.g. run from a source folder)
+        import simfleet
 
-    versions = {"simfleet": simfleet.__version__}
-    try:
-        versions["spade"] = version("spade")
-    except PackageNotFoundError:
-        versions["spade"] = None
+        versions["simfleet"] = getattr(simfleet, "__version__", None)
     versions["python"] = platform.python_version()
     versions["platform"] = platform.platform()
     return versions
