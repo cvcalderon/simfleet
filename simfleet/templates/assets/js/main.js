@@ -2,7 +2,7 @@
 // panels, and polls the state of the simulation and its agents.
 import { html, render, useState, useEffect } from "../vendor/preact-htm/preact-htm.module.js";
 import { api, poll } from "./api.js";
-import { MapView } from "./map.js";
+import { MAP_STYLES, MapView } from "./map.js";
 import { Banner, Controls, Detail, Header, Legend, Sidebar } from "./panels.js";
 
 // Routes are asked every ROUTES_EVERY polls, and the details of the selected agent every
@@ -27,6 +27,24 @@ const store = {
     open: {},
     connection: "ok",
 };
+// The map style is remembered by the browser; it may not keep it (private window). Grey by default.
+function savedMapStyle() {
+    try {
+        const style = localStorage.getItem("simfleet.mapStyle");
+        return MAP_STYLES.includes(style) ? style : "grey";
+    } catch (error) {
+        return "grey";
+    }
+}
+
+function saveMapStyle(mapStyle) {
+    try {
+        localStorage.setItem("simfleet.mapStyle", mapStyle);
+    } catch (error) {
+        // the style is kept until the page is closed
+    }
+}
+
 let redraw = () => {};
 let mapView = null;
 
@@ -109,6 +127,8 @@ function App() {
         mapView = new MapView(document.getElementById("sf-map"), {
             center: store.sim.center,
             zoom: store.sim.zoom,
+            mapStyle: savedMapStyle(),
+            onMapStyle: saveMapStyle,
             onSelect: select,
             onRoutesNotice: (routesNotice) => {
                 if (routesNotice !== store.routesNotice) update({ routesNotice });

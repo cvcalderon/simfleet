@@ -17,16 +17,23 @@ const RADIUS = { station: 7, stop: 6, transport: 6, vehicle: 6, customer: 4 };
 // Between two polls the agents move smoothly from their previous position to the new one
 // (one poll behind). With more agents drawn one by one than this, they jump instead.
 const ANIMATE_LIMIT = 3000;
+// Styles of the map: the OpenStreetMap tiles in grey (default) or in their own colours (see simfleet.css).
+export const MAP_STYLES = ["grey", "normal"];
+const MAP_STYLE_ICON =
+    '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" ' +
+    'fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor"/></svg>';
 
 function lerp(from, to, t) {
     return [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
 }
 
 export class MapView {
-    constructor(element, { center, zoom, onSelect, onRoutesNotice }) {
+    constructor(element, { center, zoom, onSelect, onRoutesNotice, mapStyle, onMapStyle }) {
         this.map = L.map(element, { preferCanvas: true, zoomControl: true, maxZoom: 19 })
             .setView(center, zoom);
         L.tileLayer(TILE_URL, { attribution: TILE_ATTRIBUTION, maxZoom: 19 }).addTo(this.map);
+        this.addMapStyleButton(onMapStyle);
+        this.setMapStyle(mapStyle);
         this.renderer = L.canvas({ padding: 0.3 });
         this.onSelect = onSelect;
         this.onRoutesNotice = onRoutesNotice;
@@ -103,6 +110,38 @@ export class MapView {
             }
         }
         requestAnimationFrame(() => this.animate());
+    }
+
+    // Button below the zoom that switches the map between grey and its own colours.
+    addMapStyleButton(onMapStyle) {
+        const control = L.control({ position: "topleft" });
+        control.onAdd = () => {
+            const bar = L.DomUtil.create("div", "leaflet-bar sf-map-style");
+            this.mapStyleButton = L.DomUtil.create("a", "", bar);
+            this.mapStyleButton.href = "#";
+            this.mapStyleButton.setAttribute("role", "button");
+            this.mapStyleButton.innerHTML = MAP_STYLE_ICON;
+            L.DomEvent.disableClickPropagation(bar);
+            L.DomEvent.on(this.mapStyleButton, "click", (event) => {
+                L.DomEvent.preventDefault(event);
+                const style = this.mapStyle === "grey" ? "normal" : "grey";
+                this.setMapStyle(style);
+                onMapStyle(style);
+            });
+            return bar;
+        };
+        control.addTo(this.map);
+    }
+
+    // Colour filter of the map tiles: "grey" or "normal" (see simfleet.css).
+    setMapStyle(style) {
+        this.mapStyle = style;
+        this.map.getContainer().dataset.mapStyle = style;
+        const grey = style === "grey";
+        this.mapStyleButton.classList.toggle("on", grey);
+        this.mapStyleButton.title = grey ? "Grey map (click for the normal map)" : "Normal map (click for the grey map)";
+        this.mapStyleButton.setAttribute("aria-pressed", String(grey));
+        this.mapStyleButton.setAttribute("aria-label", "Grey map");
     }
 
     setColorBy(colorBy) {
