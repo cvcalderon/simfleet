@@ -15,12 +15,20 @@ from loguru import logger
 from simfleet.utils.reflection import load_class
 from simfleet.utils.helpers import get_bbox_from_location
 
+# Lists of agents of a scenario
+AGENT_LISTS = ("fleets", "transports", "customers", "stations", "vehicles", "stops")
+# Centre of the map when the scenario has no "coords", and the default zoom of each case
+DEFAULT_LOCATION = "Valencia, ES"
+DEFAULT_ZOOM = 11.75
+DEFAULT_COORDS_ZOOM = 12
+
+
 def hide_passwords(item, key=None):
     """
     Recursively mask values whose dictionary key contains ``"password"``.
 
-    Dictionaries and lists are copied recursively. Matching scalar values are
-    replaced by a string of asterisks with the same length.
+    Dictionaries and lists are copied recursively. Matching values are
+    replaced by a string of asterisks with the length of their text.
 
     Args:
         item: Configuration value to sanitize.
@@ -30,16 +38,12 @@ def hide_passwords(item, key=None):
         Any: Sanitized copy or scalar value.
     """
     if isinstance(item, dict):
-        d = dict()
-        for newk, newv in item.items():
-            d[newk] = hide_passwords(newv, newk)
-    elif isinstance(item, list):
-        d = list()
-        for i in item:
-            d.append(hide_passwords(i))
-    else:
-        d = "*" * len(item) if isinstance(key, str) and "password" in key else item
-    return d
+        return {newk: hide_passwords(newv, newk) for newk, newv in item.items()}
+    if isinstance(item, list):
+        return [hide_passwords(i) for i in item]
+    if isinstance(key, str) and "password" in key:
+        return "*" * len(str(item))
+    return item
 
 
 class SimfleetConfig(object):
@@ -47,12 +51,12 @@ class SimfleetConfig(object):
     Load and normalize one SimFleet scenario configuration.
 
     Configuration is initialized with the supported agent collections, then
-    optionally updated from a JSON scenario file. Scenario-provided values
-    take precedence over constructor fallback values.
+    optionally updated from a JSON scenario file. The command-line values
+    (name, maximum time and verbosity) take precedence over the file.
 
     The object also establishes defaults for simulation control, geospatial
-    bounds, routing, XMPP/HTTP endpoints, strategy class paths, and the
-    mobility metrics processor.
+    bounds, routing, XMPP/HTTP endpoints, strategy class paths (those of the
+    taxi example), and the mobility metrics processor.
 
     Configuration values may be accessed through dictionary syntax or, when
     present in the internal configuration mapping, through attributes.
@@ -64,66 +68,56 @@ class SimfleetConfig(object):
 
         Args:
             filename (str | None): Optional JSON scenario file.
-            name (str | None): Fallback simulation name.
-            max_time: Fallback maximum simulation duration.
-            verbose: Fallback verbosity setting.
+            name (str | None): Simulation name from the command line.
+            max_time: Maximum simulation duration from the command line.
+            verbose: Verbosity from the command line.
 
         Notes:
-            When a scenario file already defines ``simulation_name``,
-            ``max_time`` or ``verbose``, those file values take precedence over
-            the corresponding constructor fallbacks.
+            ``name``, ``max_time`` and ``verbose`` replace the values of the
+            scenario file when they are given (not None).
         """
 
-        self.__config = dict()
-
-        self.__config["fleets"] = []
-        self.__config["transports"] = []
-        self.__config["customers"] = []
-        self.__config["stations"] = []
-        self.__config["vehicles"] = []
-        self.__config["stops"] = []
+        self.__config = {key: [] for key in AGENT_LISTS}
 
         if filename:
             self.load_config(filename)
 
-        self.__config["simulation_name"] = self.__config.get("simulation_name", name)
-        self.__config["max_time"] = self.__config.get("max_time", max_time)
-        self.__config["verbose"] = self.__config.get("verbose", verbose)
+        for key in AGENT_LISTS:  # a list written as null in the scenario
+            if self.__config[key] is None:
+                self.__config[key] = []
+
+        for key, value in (("simulation_name", name), ("max_time", max_time), ("verbose", verbose)):
+            if value is not None:
+                self.__config[key] = value
+            else:
+                self.__config.setdefault(key, None)
         self.__config["simulation_password"] = self.__config.get("simulation_password", "secret")
 
-        #New coords
+        # Map: "coords" (a place or [lat, lon]) and "zoom" stay as the scenario gives them;
+        # "center" and "bbox" are computed from them
         if self.__config.get("coords"):
-            if self.__config.get("zoom"):
-                input_location = get_bbox_from_location(self.__config["coords"], self.__config["zoom"])
-                logger.debug(
-                    "BoundingBox for {} is {}".format(self.__config["coords"], input_location[1])
-                )
-                self.__config["coords"] = input_location
-            else:
-                logger.debug("Default value 12 for Zoom variable")
-                input_location = get_bbox_from_location(self.__config["coords"], 12)
-                self.__config["zoom"] = 12
-                self.__config["coords"] = input_location
+            location = self.__config["coords"]
+            self.__config["zoom"] = self.__config.get("zoom", DEFAULT_COORDS_ZOOM)
         else:
-            #raise Exception("Could not find coordinates for the entered location")
-            logger.debug(
-                "Could not find coordinates for the entered location. Default coordinates: Valencia, ES"
-            )
-            default_location = get_bbox_from_location("Valencia, ES", 11.75)
-            self.__config["zoom"] = self.__config.get("zoom", 11.75)
-            self.__config["coords"] = default_location
+            location = DEFAULT_LOCATION
+            self.__config["zoom"] = self.__config.get("zoom", DEFAULT_ZOOM)
+        self.__config["center"], self.__config["bbox"] = get_bbox_from_location(
+            location, self.__config["zoom"]
+        )
+        logger.debug(
+            "Map of {} (zoom {}): centre {}, bounding box {}",
+            location, self.__config["zoom"], self.__config["center"], self.__config["bbox"],
+        )
 
-        #self.__config["coords"] = self.__config.get("coords", [39.47, -0.37])
-        #self.__config["zoom"] = self.__config.get("zoom", 12)
-
+        # Default strategies: those of the taxi example
         self.__config["transport_strategy"] = self.__config.get(
-            "transport_strategy", "simfleet.common.lib.transports.strategies.delivery.FSMDeliveryBehaviour"
+            "transport_strategy", "simfleet.common.lib.transports.strategies.taxi.FSMTaxiBehaviour"
         )
         self.__config["customer_strategy"] = self.__config.get(
-            "customer_strategy", "simfleet.common.lib.customers.strategies.taxicustomer.AcceptFirstRequestBehaviour"
+            "customer_strategy", "simfleet.common.lib.customers.strategies.taxicustomer.AcceptFirstTaxiRequestBehaviour"
         )
         self.__config["fleetmanager_strategy"] = self.__config.get(
-            "fleetmanager_strategy", "simfleet.common.lib.fleet.strategies.fleetmanager.DelegateRequestBehaviour"
+            "fleetmanager_strategy", "simfleet.common.lib.fleet.strategies.taxifleetmanager.TaxiFleetManagerStrategy"
         )
         self.__config["directory_strategy"] = self.__config.get(
             "directory_strategy", "simfleet.common.agents.directory.DirectoryStrategyBehaviour"
@@ -131,33 +125,22 @@ class SimfleetConfig(object):
         self.__config["station_strategy"] = self.__config.get(
             "station_strategy", "simfleet.common.lib.stations.models.chargingstation.ChargingService"
         )
-        #New vehicle
         self.__config["vehicle_strategy"] = self.__config.get(
             "vehicle_strategy", "simfleet.common.lib.vehicles.strategies.vehicle.FSMOneShotVehicleBehaviour"
         )
-        # New statistics
-        self.__config["mobility_metrics"] = self.__config.get(          #Metric - Renombrar
+        self.__config["mobility_metrics"] = self.__config.get(
             "mobility_metrics", "simfleet.metrics.lib.mobilitystatistics.MobilityStatisticsClass"
         )
 
-        self.__config["fleetmanager_name"] = self.__config.get(
-            "fleetmanager_name", "fleetmanager"
-        )
-        self.__config["fleetmanager_password"] = self.__config.get(
-            "fleetmanager_passwd", "fleetmanager_passwd"
-        )
         self.__config["route_host"] = self.__config.get(
             "route_host", "http://router.project-osrm.org/"
-        )
-        self.__config["route_name"] = self.__config.get("route_name", "route")
-        self.__config["route_password"] = self.__config.get(
-            "route_passwd", "route_passwd"
         )
         self.__config["directory_name"] = self.__config.get(
             "directory_name", "directory"
         )
+        # "directory_password" as documented; "directory_passwd" in older scenarios
         self.__config["directory_password"] = self.__config.get(
-            "directory_passwd", "directory_passwd"
+            "directory_password", self.__config.get("directory_passwd", "directory_passwd")
         )
 
         self.__config["host"] = self.__config.get("host", "127.0.0.1")
@@ -165,7 +148,7 @@ class SimfleetConfig(object):
         self.__config["http_port"] = self.__config.get("http_port", 9000)
         self.__config["http_ip"] = self.__config.get("http_ip", "127.0.0.1")
 
-        logger.debug("Config loaded: {}".format(self))
+        logger.debug("Config loaded: {}", self)
 
     def load_config(self, filename):
         """
@@ -174,11 +157,17 @@ class SimfleetConfig(object):
         Existing keys are overwritten by values from the file.
 
         Args:
-            filename (str): Path to the scenario JSON file.
+            filename (str): Path to the scenario JSON file (UTF-8).
+
+        Raises:
+            ValueError: If the file is not a JSON object.
         """
-        with open(filename, "r") as f:
-            logger.info("Reading config {}".format(filename))
-            self.__config.update(json.load(f))
+        logger.info("Reading config {}".format(filename))
+        with open(filename, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("the scenario must be a JSON object ({{...}}), not {}".format(type(data).__name__))
+        self.__config.update(data)
 
     @property
     def num_managers(self):
@@ -188,10 +177,7 @@ class SimfleetConfig(object):
         Returns:
             int: Number of entries in ``fleets``.
         """
-        try:
-            return len(self.__config["fleets"])
-        except KeyError:
-            return 0
+        return len(self.__config["fleets"])
 
     @property
     def num_transport(self):
@@ -201,10 +187,7 @@ class SimfleetConfig(object):
         Returns:
             int: Number of entries in ``transports``.
         """
-        try:
-            return len(self.__config["transports"])
-        except KeyError:
-            return 0
+        return len(self.__config["transports"])
 
     @property
     def num_customers(self):
@@ -214,10 +197,7 @@ class SimfleetConfig(object):
         Returns:
             int: Number of entries in ``customers``.
         """
-        try:
-            return len(self.__config["customers"])
-        except KeyError:
-            return 0
+        return len(self.__config["customers"])
 
     @property
     def num_stations(self):
@@ -227,12 +207,8 @@ class SimfleetConfig(object):
         Returns:
             int: Number of entries in ``stations``.
         """
-        try:
-            return len(self.__config["stations"])
-        except KeyError:
-            return 0
+        return len(self.__config["stations"])
 
-    #New vehicle
     @property
     def num_vehicles(self):
         """
@@ -241,12 +217,8 @@ class SimfleetConfig(object):
         Returns:
             int: Number of entries in ``vehicles``.
         """
-        try:
-            return len(self.__config["vehicles"])
-        except KeyError:
-            return 0
+        return len(self.__config["vehicles"])
 
-    # Bus line
     @property
     def num_stops(self):
         """
@@ -255,10 +227,7 @@ class SimfleetConfig(object):
         Returns:
             int: Number of entries in ``stops``.
         """
-        try:
-            return len(self.__config["stops"])
-        except KeyError:
-            return 0
+        return len(self.__config["stops"])
 
     def __getitem__(self, item):
         """
@@ -284,11 +253,14 @@ class SimfleetConfig(object):
 
         Returns:
             Any: Configuration value when the key exists.
+
+        Raises:
+            AttributeError: If the key does not exist.
         """
-        if item != "__config" and item in self.__config:
-            return self.__config[item]
-        else:
-            return super().__getattribute__(item)
+        config = self.__dict__.get("_SimfleetConfig__config", {})
+        if item in config:
+            return config[item]
+        raise AttributeError(item)
 
     def __setattr__(self, key, value):
         """
@@ -301,7 +273,7 @@ class SimfleetConfig(object):
             key (str): Attribute or configuration key.
             value: Value to assign.
         """
-        if "__config" in self.__dict__ and key in self.__config:
+        if key in self.__dict__.get("_SimfleetConfig__config", {}):
             self.__config[key] = value
         else:
             super().__setattr__(key, value)
@@ -333,6 +305,7 @@ def set_default_metrics(mobility_metrics):
     class_dict['mobility_metrics'] = load_class(mobility_metrics)
 
     return class_dict
+
 
 def set_default_strategies(
         directory_strategy,
@@ -370,7 +343,7 @@ def set_default_strategies(
     class_dict['vehicle'] = load_class(vehicle_strategy)
 
     logger.debug(
-        "Loaded default strategy classes: {}, {}, {}, {} and {}".format(
+        "Loaded default strategy classes: {}, {}, {}, {}, {} and {}".format(
             class_dict['directory'],
             class_dict['fleetmanager'],
             class_dict['transport'],

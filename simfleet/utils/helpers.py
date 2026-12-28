@@ -33,15 +33,16 @@ from loguru import logger
 from geopy.distance import geodesic as vincenty
 from geopy.geocoders import Nominatim
 
-def get_bbox_from_location(location_str, zoom):
+def get_bbox_from_location(location, zoom):
     """
-    Geocode a textual location and derive an approximate bounding box.
+    Return the centre of a location and an approximate bounding box around it.
 
-    Nominatim resolves the location centre. The configured zoom value is then
+    A location given as ``[lat, lon]`` is used as it is; a textual location is
+    resolved with Nominatim (this needs internet). The zoom value is then
     converted into a simple angular bounding box around that point.
 
     Args:
-        location_str (str): Human-readable place description.
+        location (str | list): Place description (e.g. "Valencia, ES") or ``[lat, lon]``.
         zoom (float): Zoom-like value controlling bounding-box dimensions.
 
     Returns:
@@ -52,15 +53,14 @@ def get_bbox_from_location(location_str, zoom):
     Raises:
         Exception: If Nominatim cannot resolve the requested location.
     """
-
-    geolocator = Nominatim(user_agent="zoom_bbox_simfleet")
-    location = geolocator.geocode(location_str, addressdetails=True, timeout=10)
-
-    if location is None:
-        raise Exception ("Could not find coordinates for the entered location")
-        return None
-
-    lat, lon = location.latitude, location.longitude
+    if isinstance(location, (list, tuple)) and len(location) == 2:
+        lat, lon = float(location[0]), float(location[1])
+    else:
+        geolocator = Nominatim(user_agent="zoom_bbox_simfleet")
+        found = geolocator.geocode(location, addressdetails=True, timeout=10)
+        if found is None:
+            raise Exception('Could not find coordinates for the location "{}"'.format(location))
+        lat, lon = found.latitude, found.longitude
 
     bbox_width = 360 / (2 ** zoom)
     bbox_height = bbox_width / 2
