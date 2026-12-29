@@ -4,6 +4,7 @@ from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
 from simfleet.common.mixins.customer.sharing import SharingMixin
 from simfleet.communications.protocol import QUERY_PROTOCOL
 
+import asyncio
 import json
 from uuid import uuid4
 
@@ -48,18 +49,23 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
     ``service_id`` and emits ``service_requested``. After a refused booking the
     same service is reused.
 
-    Candidate responses from several FleetManagers are matched through the same
-    ``service_id`` and merged by transport JID. Candidates are then filtered by
-    pedestrian reachability and the nearest remaining vehicle is selected.
+    FleetManagers answer with the free vehicles within the customer's maximum
+    walking distance. Answers from several FleetManagers are matched through the
+    same ``service_id`` and merged by transport JID. In this example policy the
+    customer books the nearest vehicle (``select_transport`` can be replaced by
+    another policy); if another customer booked it first, it asks again.
 
-    Running out of candidates emits ``service_failed`` and stops the customer.
+    Without an answer from the FleetManagers the customer asks again (it is not a
+    failure). An answer without vehicles emits ``service_failed`` with
+    ``no_vehicle_available`` and stops the customer.
 
     A selected vehicle is stored as the pending transport and execution
     advances to ``CUSTOMER_WAITING_FOR_APPROVAL``.
     """
 
     METRICS_MODALITY = "sharing"
-
+    # Seconds to wait for the answers of the FleetManagers before asking again
+    CANDIDATES_TIMEOUT = 60
 
     async def on_start(self):
         """Set the customer status before candidate discovery."""
@@ -83,11 +89,12 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
         when their protocol, performative, request type and ``service_id`` match the
         open request.
 
-        Candidate vehicles are deduplicated by JID, filtered by ``can_walk()``, and
-        the nearest remaining candidate is selected.
+        The customer waits up to ``CANDIDATES_TIMEOUT`` seconds for the answers, as
+        with the Directory: if none answers, it waits 5 seconds and asks again.
+        Candidate vehicles are deduplicated by JID and the nearest one is selected.
 
-        When no usable candidate remains, the service fails and the customer agent
-        stops.
+        When the answers bring no vehicle, the service fails with
+        ``no_vehicle_available`` and the customer agent stops.
 
         A selected candidate receives the booking request and the FSM advances to
         ``CUSTOMER_WAITING_FOR_APPROVAL``.
@@ -110,115 +117,99 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
             self.set_next_state(CUSTOMER_WAITING)
             return
 
-        # Request candidates only when the local retry set is empty.  The
-        # service survives refusals, so a retry never creates a second
-        # service_id.
-        if not self.agent.get_sharing_transport_candidates():
-            if self.agent.get("service") is None:
-                service = {
-                    "service_id": str(uuid4()),
-                    "modality": self.METRICS_MODALITY,
-                    "user_id": self.agent.bare_jid(self.agent.jid),
-                    "transport_id": None,
-                }
-                self.agent.set("service", service)
-                # Event: service_requested
-                self.agent.events_store.emit(
-                    event_type="service_requested",
-                    details=dict(service, origin=self.agent.get_position(), destination=self.agent.customer_dest),
-                )
+        if self.agent.get("service") is None:
+            service = {
+                "service_id": str(uuid4()),
+                "modality": self.METRICS_MODALITY,
+                "user_id": self.agent.bare_jid(self.agent.jid),
+                "transport_id": None,
+            }
+            self.agent.set("service", service)
+            # Event: service_requested
+            self.agent.events_store.emit(
+                event_type="service_requested",
+                details=dict(service, origin=self.agent.get_position(), destination=self.agent.customer_dest),
+            )
 
-            fleetmanagers = self.agent.get_fleetmanagers() or {}
-            for fleetmanager_id in fleetmanagers.keys():
-                await self.request_transport_candidates(fleetmanager_id)
+        fleetmanagers = self.agent.get_fleetmanagers() or {}
+        for fleetmanager_id in fleetmanagers.keys():
+            await self.request_transport_candidates(fleetmanager_id)
 
-            candidates = {}
-            responses = 0
+        candidates = {}
+        responses = 0
+        deadline = asyncio.get_running_loop().time() + self.CANDIDATES_TIMEOUT
 
-            while responses < len(fleetmanagers):
-                msg = await self.receive(timeout=5)
-                if not msg:
-                    break
+        while responses < len(fleetmanagers):
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            msg = await self.receive(timeout=remaining)
+            if not msg:
+                break
 
-                protocol = msg.get_metadata("protocol")
-                performative = msg.get_metadata("performative")
-                if (
-                    protocol != REQUEST_PROTOCOL
-                    or performative != INFORM_PERFORMATIVE
-                ):
-                    continue
-                try:
-                    content = json.loads(msg.body)
-                except (json.JSONDecodeError, TypeError):
-                    logger.warning(
-                        "Agent[{}]: Invalid sharing candidates response.".format(
-                            self.agent.name
-                        )
-                    )
-                    continue
-                if content.get("request_type") != "sharing_candidates":
-                    continue
-                if content.get("service_id") != self.agent.get("service")["service_id"]:
-                    logger.warning(
-                        "Agent[{}]: Ignoring stale sharing candidate response from [{}].".format(
-                            self.agent.name,
-                            msg.sender,
-                        )
-                    )
-                    continue
-
-                responses += 1
-                vehicles = content.get("vehicles", [])
-                if not isinstance(vehicles, list):
-                    continue
-                for vehicle in vehicles:
-                    if not isinstance(vehicle, dict):
-                        continue
-                    vehicle_id = vehicle.get("jid")
-                    position = vehicle.get("position")
-                    if vehicle_id is None or position is None:
-                        continue
-                    candidates[str(vehicle_id)] = vehicle
-
-            self.agent.set_sharing_transport_candidates(list(candidates.values()))
-            if not self.agent.get_sharing_transport_candidates():
-                logger.info(
-                    "Agent[{}]: No sharing transports are available for the request.".format(
+            protocol = msg.get_metadata("protocol")
+            performative = msg.get_metadata("performative")
+            if (
+                protocol != REQUEST_PROTOCOL
+                or performative != INFORM_PERFORMATIVE
+            ):
+                continue
+            try:
+                content = json.loads(msg.body)
+            except (json.JSONDecodeError, TypeError):
+                logger.warning(
+                    "Agent[{}]: Invalid sharing candidates response.".format(
                         self.agent.name
                     )
                 )
-                await self.fail_and_stop("no_usable_candidate")
-                return
-
-        valid_candidates = []
-        for candidate in self.agent.get_sharing_transport_candidates():
-            position = candidate.get("position")
-            if position is None:
                 continue
-            if self.agent.can_walk(position):
-                valid_candidates.append(candidate)
+            if content.get("request_type") != "sharing_candidates":
+                continue
+            if content.get("service_id") != self.agent.get("service")["service_id"]:
+                logger.warning(
+                    "Agent[{}]: Ignoring stale sharing candidate response from [{}].".format(
+                        self.agent.name,
+                        msg.sender,
+                    )
+                )
+                continue
 
-        self.agent.set_sharing_transport_candidates(valid_candidates)
-        if not valid_candidates:
+            responses += 1
+            vehicles = content.get("vehicles", [])
+            if not isinstance(vehicles, list):
+                continue
+            for vehicle in vehicles:
+                if not isinstance(vehicle, dict):
+                    continue
+                vehicle_id = vehicle.get("jid")
+                position = vehicle.get("position")
+                if vehicle_id is None or position is None:
+                    continue
+                candidates[str(vehicle_id)] = vehicle
+
+        if responses == 0:
+            logger.warning(
+                "Agent[{}]: No answer from the FleetManagers in {} s; asking again.".format(
+                    self.agent.name,
+                    self.CANDIDATES_TIMEOUT,
+                )
+            )
+            await self.agent.sleep(5)
+            self.set_next_state(CUSTOMER_WAITING)
+            return
+
+        self.agent.set_sharing_transport_candidates(list(candidates.values()))
+        selected_transport = self.select_transport()
+        if selected_transport is None:
             logger.info(
-                "Agent[{}]: No sharing transport is reachable on foot.".format(
+                "Agent[{}]: No sharing vehicle within the walking distance.".format(
                     self.agent.name
                 )
             )
-            await self.fail_and_stop("no_usable_candidate")
+            await self.fail_and_stop("no_vehicle_available")
             return
 
-        selected_transport = self.select_transport()
-        if selected_transport is None:
-            await self.fail_and_stop("no_usable_candidate")
-            return
-
-        transport_id = selected_transport.get("jid")
-        if transport_id is None:
-            self.agent.remove_sharing_transport_candidate(transport_id)
-            await self.fail_and_stop("no_usable_candidate")
-            return
-
+        transport_id = selected_transport["jid"]
         logger.info(
             "Agent[{}]: Selected sharing transport [{}].".format(
                 self.agent.name,
@@ -284,9 +275,11 @@ class SharingCustomerWaitingState(SharingCustomerStrategyBehaviour):
 
     def select_transport(self):
         """
-        Select the nearest candidate remaining after customer-side filtering.
+        Select the nearest candidate: the example policy.
 
-        Candidates are ordered by their precomputed ``distance`` field.
+        Candidates are ordered by the ``distance`` the FleetManager computed. Another
+        policy (a heuristic, an LLM...) may replace this method without changing the
+        FSM.
 
         Returns:
             dict | None: Selected Sharing transport candidate.
@@ -374,9 +367,9 @@ class SharingCustomerWaitingForApprovalState(
     Only responses from the currently pending transport about the current
     service are considered.
 
-    A REFUSE_PERFORMATIVE removes only that candidate. When other candidates
-    remain, the customer returns to ``CUSTOMER_WAITING`` and tries another
-    vehicle with the same ``service_id``.
+    A REFUSE_PERFORMATIVE (another customer booked the vehicle first) sends the
+    customer back to ``CUSTOMER_WAITING`` with the same service: it asks the
+    FleetManagers again, whose answer no longer includes the booked vehicle.
 
     An ACCEPT_PERFORMATIVE stores the vehicle in ``service["transport_id"]``,
     emits ``service_assigned``, stores the accepted Sharing vehicle and begins
@@ -412,9 +405,8 @@ class SharingCustomerWaitingForApprovalState(
         JSON, unsupported performatives and answers about another service leave the
         current booking unresolved.
 
-        A refusal removes the pending vehicle. If other candidates remain, the FSM
-        returns to ``CUSTOMER_WAITING`` keeping the service, so the next candidate
-        is tried with the same ``service_id``.
+        A refusal returns to ``CUSTOMER_WAITING`` keeping the service, so the
+        customer asks again for the free vehicles.
 
         An acceptance emits ``service_assigned`` and stores the selected transport.
         The walking ``movement_completed`` (``phase="approach"``,
@@ -490,11 +482,8 @@ class SharingCustomerWaitingForApprovalState(
                     pending_transport_id,
                 )
             )
-            self.agent.remove_sharing_transport_candidate(pending_transport_id)
             self.agent.clear_sharing_pending_transport()
-            if not self.agent.get_sharing_transport_candidates():
-                await self.fail_and_stop("no_usable_candidate")
-                return
+            self.agent.clear_sharing_transport_candidates()
             self.agent.status = CUSTOMER_WAITING
             self.set_next_state(CUSTOMER_WAITING)
             return
@@ -880,11 +869,11 @@ class FSMSharingCustomerStrategyBehaviour(
     The FSM coordinates five phases:
 
     ``CUSTOMER_WAITING``
-        Discover FleetManagers and usable Sharing vehicles.
+        Discover FleetManagers and book the nearest Sharing vehicle.
 
     ``CUSTOMER_WAITING_FOR_APPROVAL``
-        Resolve booking of the selected candidate. Refusal may retry another
-        candidate with the same ``service_id``.
+        Resolve booking of the selected vehicle. After a refusal the customer
+        asks again for the free vehicles.
 
     ``CUSTOMER_MOVING_TO_TRANSPORT``
         Monitor the pedestrian approach to the reserved vehicle and emit its
