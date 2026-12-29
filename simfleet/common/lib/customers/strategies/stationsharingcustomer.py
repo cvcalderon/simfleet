@@ -4,6 +4,7 @@ from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
 from simfleet.common.mixins.customer.sharing import SharingMixin
 from simfleet.communications.protocol import QUERY_PROTOCOL
 
+import asyncio
 import json
 from uuid import uuid4
 
@@ -50,12 +51,15 @@ class StationSharingCustomerWaitingState(
     On the first run the customer creates the service in
     ``self.agent.get("service")`` and emits ``service_requested``.
 
-    FleetManagers return origin and destination station candidates. The customer
-    picks an origin station with vehicles near its position and a destination
-    station with docks near its final destination.
+    FleetManagers return the stations within the customer's maximum walking
+    distance of its origin and of its destination, with their bikes and docks.
+    In this example policy the customer picks the station nearest to its origin
+    and the one nearest to its destination, without looking at their bikes or
+    docks (``select_station_pair`` can be replaced by another policy).
 
-    Without FleetManagers or a valid pair of stations, the customer keeps the same
-    service and tries again.
+    Without FleetManagers, or without an answer from them, the customer keeps the
+    same service and asks again. An answer without origin or destination
+    stations fails the trip (``no_station_available``).
 
     With a pair of stations, the customer walks to the origin station. If it is
     already there, a zero-distance ``movement_completed`` with
@@ -66,6 +70,8 @@ class StationSharingCustomerWaitingState(
     """
 
     METRICS_MODALITY = "station_sharing"
+    # Seconds to wait for the answers of the FleetManagers before asking again
+    CANDIDATES_TIMEOUT = 60
 
     async def on_start(self):
         """Set the waiting status before discovering feasible stations."""
@@ -84,9 +90,11 @@ class StationSharingCustomerWaitingState(
         Without FleetManagers, the customer waits and tries again with the same
         service.
 
-        Station candidates from all FleetManagers are merged by station JID. If no
-        valid pair can be chosen, the candidates are cleared and the customer stays in
-        ``CUSTOMER_WAITING``.
+        The customer waits up to ``CANDIDATES_TIMEOUT`` seconds for the answers of
+        the FleetManagers, as with the Directory: if none answers, it waits 5 seconds
+        and asks again (it is not a failure). Station candidates from all answers are
+        merged by station JID. If there is no origin or no destination station, the
+        trip fails (``no_station_available``) and is handled in ``CUSTOMER_IN_DEST``.
 
         With a valid pair, the customer starts walking to the origin station.
         AlreadyInDestination emits ``movement_completed`` with ``phase="approach"``,
@@ -121,60 +129,72 @@ class StationSharingCustomerWaitingState(
             self.set_next_state(CUSTOMER_WAITING)
             return
 
-        if (
-            not self.agent.get_sharing_origin_station_candidates()
-            or not self.agent.get_sharing_destination_station_candidates()
-        ):
-            await self.request_station_candidates()
-            origin_stations = {}
-            destination_stations = {}
-            fleetmanagers = self.agent.get_fleetmanagers()
-            responses = 0
+        await self.request_station_candidates()
+        origin_stations = {}
+        destination_stations = {}
+        fleetmanagers = self.agent.get_fleetmanagers()
+        responses = 0
+        deadline = asyncio.get_running_loop().time() + self.CANDIDATES_TIMEOUT
 
-            while responses < len(fleetmanagers):
-                msg = await self.receive(timeout=5)
-                if not msg:
-                    break
-                if msg.get_metadata("protocol") != REQUEST_PROTOCOL:
-                    continue
-                if msg.get_metadata("performative") != INFORM_PERFORMATIVE:
-                    continue
-                try:
-                    content = json.loads(msg.body)
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if content.get("request_type") != "station_sharing_candidates":
-                    continue
-                if content.get("service_id") != self.agent.get("service")["service_id"]:
-                    logger.warning(
-                        "Agent[{}]: Ignoring stale station-sharing candidate response from [{}].".format(
-                            self.agent.name,
-                            msg.sender,
-                        )
+        while responses < len(fleetmanagers):
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            msg = await self.receive(timeout=remaining)
+            if not msg:
+                break
+            if msg.get_metadata("protocol") != REQUEST_PROTOCOL:
+                continue
+            if msg.get_metadata("performative") != INFORM_PERFORMATIVE:
+                continue
+            try:
+                content = json.loads(msg.body)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if content.get("request_type") != "station_sharing_candidates":
+                continue
+            if content.get("service_id") != self.agent.get("service")["service_id"]:
+                logger.warning(
+                    "Agent[{}]: Ignoring stale station-sharing candidate response from [{}].".format(
+                        self.agent.name,
+                        msg.sender,
                     )
-                    continue
+                )
+                continue
 
-                responses += 1
-                for station in content.get("origin_stations", []):
-                    station_jid = station.get("jid")
-                    if station_jid is not None:
-                        origin_stations[str(station_jid)] = station
-                for station in content.get("destination_stations", []):
-                    station_jid = station.get("jid")
-                    if station_jid is not None:
-                        destination_stations[str(station_jid)] = station
+            responses += 1
+            for station in content.get("origin_stations", []):
+                station_jid = station.get("jid")
+                if station_jid is not None:
+                    origin_stations[str(station_jid)] = station
+            for station in content.get("destination_stations", []):
+                station_jid = station.get("jid")
+                if station_jid is not None:
+                    destination_stations[str(station_jid)] = station
 
-            self.agent.set_sharing_origin_station_candidates(list(origin_stations.values()))
-            self.agent.set_sharing_destination_station_candidates(list(destination_stations.values()))
+        if responses == 0:
+            logger.warning(
+                "Agent[{}]: No answer from the FleetManagers in {} s; asking again.".format(
+                    self.agent.name,
+                    self.CANDIDATES_TIMEOUT,
+                )
+            )
+            await self.agent.sleep(5)
+            self.set_next_state(CUSTOMER_WAITING)
+            return
+
+        self.agent.set_sharing_origin_station_candidates(list(origin_stations.values()))
+        self.agent.set_sharing_destination_station_candidates(list(destination_stations.values()))
 
         origin_station, destination_station = self.select_station_pair()
         if origin_station is None or destination_station is None:
-            logger.info(
-                "Agent[{}]: No feasible station pair available.".format(self.agent.name)
+            logger.warning(
+                "Agent[{}]: No origin or destination station within the walking distance.".format(
+                    self.agent.name
+                )
             )
-            self.agent.clear_sharing_station_candidates()
-            await self.agent.sleep(5)
-            self.set_next_state(CUSTOMER_WAITING)
+            self.set_generic_trip_failure("no_station_available")
+            self.set_next_state(CUSTOMER_IN_DEST)
             return
 
         self.agent.set_sharing_origin_station(origin_station)
@@ -293,90 +313,43 @@ class StationSharingCustomerWaitingState(
 
     def select_station_pair(self):
         """
-        Select the baseline origin and destination StationSharing station pair.
+        Select the origin and destination stations: the nearest ones.
 
-        Origin candidates must expose a position and at least one available
-        vehicle. Destination candidates must expose a position and at least one
-        available dock.
-
-        The baseline policy selects independently:
-
-        - the feasible origin station nearest to the customer's current position;
-        - the feasible destination station nearest to the customer's final
-          destination.
-
-        It does not jointly optimize the complete origin-destination pair.
-
-        The method is intentionally isolated so alternative policies may replace
-        this baseline without changing the surrounding FSM.
+        The origin station is the one nearest to the customer's current position
+        and the destination station the one nearest to the customer's final
+        destination. Their bikes and docks are not considered: if the origin
+        station has no bike or the destination station no dock when the customer
+        gets there, the trip fails. This is a simple example policy; another one
+        (a heuristic, an LLM...) may replace this method without changing the FSM.
 
         Returns:
             tuple: ``(origin_station, destination_station)`` or ``(None, None)``
-            when no feasible pair exists.
+            when there is no origin or no destination station with a position.
         """
-
-        origin_candidates = (
-            self.agent.get_sharing_origin_station_candidates()
-        )
-
-        destination_candidates = (
-            self.agent.get_sharing_destination_station_candidates()
-        )
-
-        if (
-            not origin_candidates
-            or not destination_candidates
-        ):
-            return None, None
-
-        origin_position = (
-            self.agent.get_position()
-        )
-
-        destination_position = (
-            self.agent.customer_dest
-        )
-
         origin_candidates = [
             station
-            for station in origin_candidates
-            if station.get("available_bikes", 0) > 0
-            and station.get("position") is not None
+            for station in self.agent.get_sharing_origin_station_candidates() or []
+            if station.get("position") is not None
         ]
-
         destination_candidates = [
             station
-            for station in destination_candidates
-            if station.get("available_docks", 0) > 0
-            and station.get("position") is not None
+            for station in self.agent.get_sharing_destination_station_candidates() or []
+            if station.get("position") is not None
         ]
-
-        if (
-            not origin_candidates
-            or not destination_candidates
-        ):
+        if not origin_candidates or not destination_candidates:
             return None, None
 
+        origin_position = self.agent.get_position()
+        destination_position = self.agent.customer_dest
         origin_station = min(
             origin_candidates,
-            key=lambda station: distance_in_meters(
-                origin_position,
-                station["position"]
-            )
+            key=lambda station: distance_in_meters(origin_position, station["position"]),
         )
-
         destination_station = min(
             destination_candidates,
-            key=lambda station: distance_in_meters(
-                destination_position,
-                station["position"]
-            )
+            key=lambda station: distance_in_meters(destination_position, station["position"]),
         )
-
-        return (
-            origin_station,
-            destination_station
-        )
+        return origin_station, destination_station
 
 
 class StationSharingCustomerMovingToStationState(

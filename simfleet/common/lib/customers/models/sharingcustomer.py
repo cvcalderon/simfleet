@@ -14,6 +14,10 @@ from simfleet.communications.protocol import (
 )
 from simfleet.utils.status import CUSTOMER_IN_TRANSPORT
 
+# Maximum distance (m) a sharing customer walks to a vehicle or a station, unless
+# the scenario gives "max_walking_dist"
+DEFAULT_MAX_WALKING_DIST = 600
+
 
 class SharingCustomerAgent(SharingMixin, PedestrianAgent):
     """
@@ -21,7 +25,8 @@ class SharingCustomerAgent(SharingMixin, PedestrianAgent):
 
     SharingMixin keeps the sharing state (selected vehicle, stations, failure).
     The configured strategy decides how vehicles or stations are chosen, booked
-    and used.
+    and used. The customer walks at most ``DEFAULT_MAX_WALKING_DIST`` metres
+    unless the scenario gives another ``max_walking_dist``.
     """
 
     def __init__(self, agentjid, password):
@@ -33,6 +38,7 @@ class SharingCustomerAgent(SharingMixin, PedestrianAgent):
             password (str): XMPP authentication password.
         """
         PedestrianAgent.__init__(self, agentjid, password)
+        self.max_walking_dist = DEFAULT_MAX_WALKING_DIST
         self._init_sharing_state()
 
 

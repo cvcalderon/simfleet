@@ -19,14 +19,11 @@ class StationSharingFleetManagerStrategy(FleetManagerStrategyBehaviour):
     FleetManager strategy for station-based sharing services.
 
     The strategy discovers operational sharing stations and
-    provides the customer with two candidate lists:
+    provides the customer with two candidate lists, origin and
+    destination stations, with their available bikes and docks.
 
-    - origin stations with available bikes
-    - destination stations with available docks
-
-    The FleetManager performs preliminary filtering based on
-    walking distance, but the final station selection is made
-    by the customer.
+    Only the customer's optional maximum walking distance filters
+    them; the final station selection is made by the customer.
     """
 
     async def run(self):
@@ -161,25 +158,21 @@ class StationSharingFleetManagerStrategy(FleetManagerStrategyBehaviour):
                 position
             )
 
-            if available_bikes > 0:
+            if (
+                max_walking_distance is None
+                or distance_to_origin <= max_walking_distance
+            ):
+                origin_stations.append(
+                    station.copy()
+                )
 
-                if (
-                    max_walking_distance is None
-                    or distance_to_origin <= max_walking_distance
-                ):
-                    origin_stations.append(
-                        station.copy()
-                    )
-
-            if available_docks > 0:
-
-                if (
-                    max_walking_distance is None
-                    or distance_to_destination <= max_walking_distance
-                ):
-                    destination_stations.append(
-                        station.copy()
-                    )
+            if (
+                max_walking_distance is None
+                or distance_to_destination <= max_walking_distance
+            ):
+                destination_stations.append(
+                    station.copy()
+                )
 
         reply = Message()
 
