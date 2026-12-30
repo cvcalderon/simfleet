@@ -366,7 +366,8 @@ class SimulatorAgent(Agent):
                 name, password, class_, fleet_type=fleet_type, strategy=strategy, optional=optional
             )
 
-            self.set_icon(agent, icon, default=fleet_type)
+            self.set_icon(agent, icon, default=fleet_type)  # icon of the fleet
+            agent.icon = self.assigning_fleet_icon(agent.default_icon)  # own icon, for the web interface
             coros.append(self.async_start_agent(agent))
         return coros
 
@@ -442,7 +443,7 @@ class SimulatorAgent(Agent):
                 registration=registration,
                 route_profile=route_profile,
             )
-            self.set_icon(agent, icon, default="transport")
+            self.set_icon(agent, icon)
 
             if delay is not None:
                 if delay not in self.delayed_launch_agents:
@@ -498,7 +499,7 @@ class SimulatorAgent(Agent):
                 destinations=destinations,
             )
 
-            self.set_icon(agent, icon, default="customer")
+            self.set_icon(agent, icon)
 
             if delay is not None:
                 if delay not in self.delayed_launch_agents:
@@ -533,7 +534,7 @@ class SimulatorAgent(Agent):
                 strategy=strategy,
                 registration=registration,
             )
-            self.set_icon(agent, icon, default="electric_station")
+            self.set_icon(agent, icon)
 
             coros.append(self.async_start_agent(agent))
         return coros
@@ -576,7 +577,7 @@ class SimulatorAgent(Agent):
                 registration=registration,
             )
 
-            self.set_icon(agent, icon, default="solar_station")
+            self.set_icon(agent, icon)
 
             coros.append(self.async_start_agent(agent))
         return coros
@@ -618,7 +619,7 @@ class SimulatorAgent(Agent):
                 registration=registration,
                 route_profile=route_profile,
             )
-            self.set_icon(agent, icon, default="drone")
+            self.set_icon(agent, icon)
 
             if delay is not None:
                 if delay not in self.delayed_launch_agents:
@@ -665,13 +666,20 @@ class SimulatorAgent(Agent):
         return icon
 
     def set_icon(self, agent, icon, default=None):
-        if icon:
-            if icon.startswith("data:image"):
-                agent.set_icon(icon)
-            else:
-                agent.set_icon(self.assigning_fleet_icon(icon, default))
+        """
+        Sets the icon of an agent.
+
+        Args:
+            agent: the agent.
+            icon (str): the ``icon`` of the scenario: a category of the catalog ("taxi") or a data URI. Can be None.
+            default (str): the category used when ``icon`` is not given or does not exist.
+                By default, the ``default_icon`` of the agent's model.
+        """
+        default = default or agent.default_icon
+        if icon and icon.startswith("data:image"):
+            agent.set_icon(icon)
         else:
-            agent.set_icon(self.assigning_fleet_icon(default))
+            agent.set_icon(self.assigning_fleet_icon(icon or default, default))
 
     def set_directory(self, agent):
         self.directory_agent = agent

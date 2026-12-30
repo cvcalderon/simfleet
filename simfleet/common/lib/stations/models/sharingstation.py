@@ -44,6 +44,9 @@ class SharingStationAgent(ServiceStationAgent):
     published Presence state.
     """
 
+    # Icon category used when the scenario does not give one
+    default_icon = "bike_station"
+
     def __init__(self, agentjid, password):
         """
         Initialize the common agent-backed service-station infrastructure.

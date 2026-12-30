@@ -30,7 +30,8 @@ class SharingAgent(TransportAgent):
     operational behaviour is implemented by the corresponding strategy.
     """
 
-    pass
+    # Icon category used when the scenario does not give one
+    default_icon = "bike"
 
 
 class SharingStrategyBehaviour(State):

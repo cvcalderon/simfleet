@@ -167,6 +167,28 @@ def test_icons_of_the_catalog_keep_their_fleet_name(simulator):
     assert simulator.get_icon_key(taxi_icon) == "taxi:0"
     assert simulator.get_icon_key(None) is None
 
+    # Every model has the default icon of its category in the catalog
+    models = "simfleet.common.lib"
+    for class_name in (
+        "simfleet.common.agents.fleetmanager.FleetManagerAgent",
+        models + ".transports.models.taxi.TaxiAgent",
+        models + ".transports.models.electrictaxi.ElectricTaxiAgent",
+        models + ".transports.models.sharing.SharingAgent",
+        models + ".transports.models.stationsharing.StationSharingAgent",
+        models + ".transports.models.publictransport.PublicTransportAgent",
+        models + ".vehicles.models.vehicle.VehicleAgent",
+        models + ".customers.models.taxicustomer.TaxiCustomerAgent",
+        models + ".stations.models.chargingstation.ChargingStationAgent",
+        models + ".stations.models.sharingstation.SharingStationAgent",
+        models + ".stations.models.publictransportstop.PublicTransportStopAgent",
+    ):
+        assert load_class(class_name).default_icon in simulator._icons, class_name
+
+    # Without "icon" in the scenario, the agent gets an icon of its model
+    taxi = load_class(models + ".transports.models.taxi.TaxiAgent")("taxi_1@localhost", "secret")
+    simulator.set_icon(taxi, None)
+    assert simulator.get_icon_key(taxi.icon).startswith("taxi:")
+
 
 def test_route_signature_changes_with_the_route(simulator):
     route = [[39.47, -0.37], [39.48, -0.36]]

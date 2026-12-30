@@ -42,6 +42,10 @@ class VehicleAgent(MovableMixin, GeoLocatedAgent):
     Operational decisions belong to the configured strategy rather than to
     this model.
     """
+
+    # Icon category used when the scenario does not give one
+    default_icon = "drone"
+
     def __init__(self, agentjid, password):
         """
         Initialize the common runtime state of a vehicle.

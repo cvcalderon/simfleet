@@ -37,6 +37,9 @@ class QueueStationAgent(GeoLocatedAgent):
     actually served.
     """
 
+    # Icon category used when the scenario does not give one
+    default_icon = "electric_station"
+
     def __init__(self, agentjid, password):
         """
         Initialize station queue state and its queue-management behaviour.

@@ -27,6 +27,9 @@ class StationSharingAgent(TransportAgent):
     transitions are implemented by the StationSharing strategy.
     """
 
+    # Icon category used when the scenario does not give one
+    default_icon = "bike"
+
     def __init__(self, agentjid, password):
         """
         Initialize station-sharing transfer context.

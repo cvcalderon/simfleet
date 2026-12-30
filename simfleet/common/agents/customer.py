@@ -28,6 +28,10 @@ class CustomerAgent(GeoLocatedAgent):
     The base class also provides neutral completion hooks used by the
     multimodal customer orchestrator without changing legacy customers.
     """
+
+    # Icon category used when the scenario does not give one
+    default_icon = "customer"
+
     def __init__(self, agentjid, password):
         """
         Initialize common customer state.

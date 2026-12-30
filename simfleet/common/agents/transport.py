@@ -25,6 +25,10 @@ class TransportAgent(VehicleAgent):
             transport_type (str): Represents the type of transport (e.g., bus, taxi).
             customer_in_transport_event (asyncio.Event): Event that tracks when a customer boards the transport.
         """
+
+    # Icon category used when the scenario does not give one
+    default_icon = "default"
+
     def __init__(self, agentjid, password):
         super().__init__(agentjid=agentjid, password=password)
         self.set("assigned_customer", {})

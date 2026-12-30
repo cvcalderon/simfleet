@@ -50,6 +50,9 @@ class PublicTransportAgent(
     transitions remain responsibilities of the configured strategy.
     """
 
+    # Icon category used when the scenario does not give one
+    default_icon = "bus"
+
     def __init__(
         self,
         agentjid,

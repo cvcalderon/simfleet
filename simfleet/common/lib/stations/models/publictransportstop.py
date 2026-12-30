@@ -40,6 +40,9 @@ class PublicTransportStopAgent(
     explicitly confirmed.
     """
 
+    # Icon category used when the scenario does not give one
+    default_icon = "stop"
+
     def __init__(
         self,
         agentjid,

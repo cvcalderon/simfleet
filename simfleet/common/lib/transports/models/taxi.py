@@ -38,6 +38,9 @@ class TaxiAgent(TransportAgent):
     return decisions are handled by the taxi strategy.
     """
 
+    # Icon category used when the scenario does not give one
+    default_icon = "taxi"
+
     def __init__(self, agentjid, password, **kwargs):
         """
         Initialize taxi-specific positional context.

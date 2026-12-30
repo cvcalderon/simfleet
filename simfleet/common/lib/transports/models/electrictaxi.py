@@ -28,6 +28,10 @@ class ElectricTaxiAgent(ChargeableMixin, TaxiAgent):
     Charging decisions and FSM transitions remain responsibilities of the
     electric-taxi strategy.
     """
+
+    # Icon category used when the scenario does not give one
+    default_icon = "ecar"
+
     def __init__(self, agentjid, password, **kwargs):
         """
         Initialize taxi and charging-specific runtime state.

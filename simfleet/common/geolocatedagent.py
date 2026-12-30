@@ -20,6 +20,10 @@ class GeoLocatedAgent(SimfleetAgent):
             boundingbox (tuple): The bounding box coordinates that define the area where the agent can be placed.
             icon (str): The visual representation or icon of the agent.
     """
+
+    # Icon category used when the scenario does not give one
+    default_icon = "default"
+
     def __init__(self, agentjid, password):
         super().__init__(agentjid, password)
         self.route_host = None

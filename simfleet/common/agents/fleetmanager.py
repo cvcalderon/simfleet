@@ -40,6 +40,9 @@ class FleetManagerAgent(SimfleetAgent):
     customer coordination.
     """
 
+    # Icon category used when the scenario does not give one
+    default_icon = "manager"
+
     def __init__(self, agentjid, password):
         """
         Initialize fleet resource storage and common manager state.
@@ -52,7 +55,8 @@ class FleetManagerAgent(SimfleetAgent):
         super().__init__(agentjid, password)
 
         self.resources_in_fleet = 0
-        self.fleet_icon = None
+        self.fleet_icon = None   # icon given to the transports of the fleet
+        self.icon = None         # own icon, shown in the web interface
         self.clear_agents()
 
 
