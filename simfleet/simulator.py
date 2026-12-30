@@ -819,7 +819,7 @@ class SimulatorAgent(Agent):
                             self.agent.simulation_init_time + delay
                         )
                         self.agent.add_behaviour(
-                            DelayedLaunchBehaviour(agents, start_at=start_time)
+                            DelayedLaunchBehaviour(agents, delay, start_at=start_time)
                         )
 
                     logger.success("Simulation started.")
@@ -1749,17 +1749,26 @@ class SimulatorAgent(Agent):
 
 
 class DelayedLaunchBehaviour(TimeoutBehaviour):
-    def __init__(self, agents, *args, **kwargs):
+    def __init__(self, agents, delay, *args, **kwargs):
         self.agents = agents
+        self.delay = delay
         super().__init__(*args, **kwargs)
 
     async def run(self):
         for agent in self.agents:
             agent.is_launched = True
 
-        # Launch all agents concurrently
-        await asyncio.gather(*(agent.start() for agent in self.agents))
-        logger.debug(f"[{datetime.now()}] 🚀 Launched {len(self.agents)} agents concurrently.")
+        # Start the agents in batches, as in the load: an agent that cannot
+        # start fails the simulation instead of being lost silently.
+        try:
+            await self.agent.gather_batch([agent.start() for agent in self.agents])
+        except Exception as e:
+            logger.exception("Error starting the agents with delay {} s".format(self.delay))
+            self.agent.fail(
+                "error starting the agents with delay {} s: {}".format(self.delay, describe_error(e))
+            )
+            return
+        logger.debug("Started {} agents with delay {} s.".format(len(self.agents), self.delay))
 
 
 class CoordinationBehaviour(CyclicBehaviour):

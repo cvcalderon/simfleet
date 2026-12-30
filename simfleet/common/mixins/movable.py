@@ -2,6 +2,7 @@ from asyncio.log import logger
 from collections import deque
 from simfleet.utils.helpers import AlreadyInDestination, PathRequestException, distance_in_meters, kmh_to_ms
 from spade.behaviour import PeriodicBehaviour
+from spade.template import Template
 from simfleet.utils.routing import chunk_path, request_path
 
 ONESECOND_IN_MS = 1000
@@ -123,7 +124,8 @@ class MovableMixin:
         self.route_count += 1
 
         behav = MovingBehaviour(period=1)
-        self.add_behaviour(behav)
+        # Movement reads no messages: an empty template keeps its mailbox empty.
+        self.add_behaviour(behav, ~Template())
 
         return (
             distance,
