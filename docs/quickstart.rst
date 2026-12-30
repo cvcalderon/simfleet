@@ -1,141 +1,140 @@
-============
+==========
 Quickstart
-============
+==========
 
-This quickstart guide demonstrates how to launch a basic simulation in SimFleet using vehicles as the sole mode of transportation with
-the web-based graphical interface (GUI). Make sure you have the appropriate configuration file (in this case, ``vehicles.json``), which defines vehicle movements with specified
-origins and destinations.
+In this tutorial you will run a small taxi service in Valencia: two taxis and three customers. You will watch it on a
+map, read its results and see what changes with one more taxi. It takes about ten minutes.
 
-Steps to Start a Simulation:
+.. figure:: images/quickstart/running.png
+    :align: center
+    :alt: The web page of SimFleet with the taxis on their way
 
-Setting the Scenario
-====================
+    What you will see: the taxis (orange) and their routes, and the customers (blue)
 
-SimFleet requires a configuration file to define a simulation scenario, including the information of each present agent. The configuration file must be written in **JSON format**.
+You need SimFleet installed (see :doc:`installation`) and an internet connection.
 
-Here's an example of a configuration file of a scenario with only two vehicle agents:
+1. Write the scenario
+=====================
+
+A simulation is described in a JSON file called *scenario*. Create a folder for your simulations and save this file in
+it with the name ``taxis.json`` (or :download:`download it <examples/taxis.json>`):
+
+.. literalinclude:: examples/taxis.json
+    :language: json
+
+These are its parts:
+
+* The first fields are the name of the simulation, the centre of the map, its zoom and the time that the simulation
+  lasts, in seconds.
+* ``fleets`` has the **fleet manager**. It receives the requests of the customers and gives each one to a taxi.
+* ``transports`` has the **taxis**, with their initial position and their speed in km/h. The speed is very high on
+  purpose, so you do not have to wait. ``registration`` says which fleet each taxi belongs to; the manager only uses
+  the taxis with ``"presence": true``.
+* ``customers`` has the **customers**: where each one is and where it wants to go. The third one appears five seconds
+  after the start (``delay``).
+
+Every position is written as ``[latitude, longitude]``.
+
+2. Start SimFleet
+=================
+
+Open a terminal in the folder of the file and run:
+
+.. code-block:: bash
+
+    simfleet --config taxis.json --xmpp embedded
+
+SimFleet creates the agents and waits for you. It is ready when you see these lines:
+
+.. code-block:: text
+
+    Web interface running at http://127.0.0.1:9000/app
+    ...
+    Simulation state: READY
+
+Leave the terminal open: the simulation runs in it.
+
+3. Run the simulation
+=====================
+
+Open http://127.0.0.1:9000/app in your browser. The page shows the map, the list of agents on the left and the state
+of the simulation at the top.
+
+.. figure:: images/quickstart/ready.png
+    :align: center
+    :alt: The page before the simulation starts
+
+    The simulation is ready to start: two taxis and the first two customers
+
+Press **Run**. The two taxis go to pick up the first two customers and take them to their destinations. The third
+customer has to wait, because no taxi is free.
+
+A circle with a number is a group of agents that are close to each other: click it, or zoom in, to separate them.
+
+4. Look at an agent
+===================
+
+Click a taxi on the map, or open **Transports** in the list and click ``taxi1``. A panel shows what the agent is doing
+and its route is highlighted.
+
+.. figure:: images/quickstart/detail.png
+    :align: center
+    :alt: The details of a taxi
+
+    The details of ``taxi1`` on its way to ``customer1``
+
+In the box at the bottom left, choose **Colour by: Status** to see at a glance who is waiting and who is moving.
+
+5. Read the results
+===================
+
+The simulation ends when its time is over, three minutes in this scenario. You can end it before with **Stop**. The
+terminal shows a summary for each type of service:
+
+.. code-block:: text
+
+    Simulation Results:
+    taxi: services=3 completed=3 failed=0 unfinished=0
+
+The three customers reached their destinations. The results are saved in a new folder inside ``runs``, with the name of
+the simulation and its date. These are the main files:
+
+* ``simfleet_metrics_taxi.json``: the metrics of the taxi service.
+* ``events.json``: everything that happened, event by event.
+* ``simulation.log``: the messages of the terminal.
+
+Open ``simfleet_metrics_taxi.json`` and look for ``waiting_time_s`` in each service: the seconds that each customer
+waited for the taxi. The first two customers waited 10 and 14 seconds. ``customer3`` waited 83 seconds, because both
+taxis were busy. Your numbers will be similar, but not the same: they depend a little on each run.
+
+6. Add a taxi
+=============
+
+Would one more taxi help? In ``taxis.json``, write a comma after the ``}`` that closes ``taxi2`` and add this taxi:
 
 .. code-block:: json
 
     {
-    "fleets": [],
-    "transports": [],
-    "customers": [],
-    "stations": [],
-    "vehicles": [
-        {
-            "speed": 2000,
-            "class": "simfleet.common.lib.vehicles.models.vehicle.VehicleAgent",
-            "position": [
-                39.457364,
-                -0.401621
-            ],
-            "destination": [
-                39.45333818,
-                -0.33223699
-            ],
-            "password": "secret",
-            "name": "drone1",
-            "icon": "drone"
-        },
-        {
-            "speed": 2000,
-            "class": "simfleet.common.lib.vehicles.models.vehicle.VehicleAgent",
-            "password": "secret",
-            "name": "drone2",
-            "icon": "drone"
-        }
-	],
-    "simulation_name": "drone",
-    "max_time": 30,
-    "vehicle_strategy": "simfleet.common.lib.vehicles.strategies.vehicle.FSMOneShotVehicleBehaviour",
-    "host": "localhost",
-    "http_port": 9000
-
+        "name": "taxi3",
+        "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
+        "fleet_type": "taxi",
+        "registration": {"fleet": "fleet1", "presence": true},
+        "position": [39.4600, -0.3650],
+        "speed": 500
     }
 
-Starting the Simulator
-======================
+Run it again. With ``--autorun`` it starts without pressing **Run**:
 
-Once you have downloaded the configuration file ``vehicles.json``, open a console in the same folder and start the simulator using the following command:
+.. code-block:: bash
 
-.. code-block:: console
+    simfleet --config taxis.json --xmpp embedded --autorun
 
-    $ simfleet --config vehicles.json
+Now ``customer3`` waits 8 seconds instead of 83: the new taxi was free and close to it.
 
-.. hint:: For the simulator to work, you need to run the XMPP message server. To do this, open a new command prompt and run the following command:
+You have written a scenario, run it, and used its results to compare two fleets.
 
-    .. code-block:: console
+Next steps
+==========
 
-        $ spade run
-
-Accessing the GUI
-=================
-
-A more user-friendly way to interact with SimFleet is through the built-in Graphical User Interface (GUI). This interface can be accessed via any web browser and serves as a viewer for your running simulations.
-
-To open the GUI, simply visit the address shown on the screen when you start the simulator. The address will be displayed in the console output.
-
-.. hint::
-    The Simulator agent is who raises the GUI and shows the address in the console output:
-
-    .. code-block:: console
-
-        2024-11-25 16:29:07.229 | INFO     | simfleet.simulator:setup:110 - Web interface running at http://127.0.0.1:9000/app
-
-    This address is (in most cases): `http://127.0.0.1:9000/app <http://127.0.0.1:9000/app>`_
-
-GUI Overview
-============
-
-Once you visit the GUI address you see an interface like this:
-
-.. figure:: images/quickstart/gui_1.png
-    :align: center
-    :alt: GUI at startup
-
-GUI at startup
-
-In the GUI you can see a map of the city on the right and a Control Panel with various options on the left:
-
-#. A **Run** button that starts the simulation.
-
-#. A **Stop** button to stop and reset the simulation.
-
-#. A **Download** button to get the simulation events in json format.
-
-#. A collapsable tree view with the agents that are active in the simulation.
-
-When you press the **Run** button, the simulation will show the vehicles moving to their destinations.
-
-.. figure:: images/quickstart/gui_2.png
-    :align: center
-    :alt: Simulation in progress
-
-Simulation in progress
-
-Stopping the Simulator
-======================
-
-The console will display the default logging information during the simulation. You can stop the simulator by pressing ``Ctrl+C``
-in the terminal or by clicking the **Stop** button in the GUI.
-
-.. code-block:: console
-
-    $ simfleet --config vehicles.json
-    2024-11-25 16:35:15.429 | INFO     | simfleet.config.settings:load_config:134 - Reading config vehicles.json
-    2024-11-25 16:35:15.710 | INFO     | simfleet.simulator:__init__:89 - Starting SimFleet (simulation_drone)
-    2024-11-25 16:35:15.722 | INFO     | simfleet.simulator:load_icons:467 - Reading icons /simfleet/templates/data/img_drones.json
-    2024-11-25 16:35:15.934 | INFO     | simfleet.common.agents.directory:setup:63 - Directory agent directory running
-    2024-11-25 16:35:15.935 | INFO     | simfleet.simulator:__init__:119 - Creating 0 managers, 0 transports, 0 customers, 0 stations and 2 vehicles.
-    2024-11-25 16:35:15.935 | INFO     | simfleet.simulator:load_scenario:169 - Loading scenario...
-    2024-11-25 16:35:15.937 | INFO     | simfleet.simulator:load_scenario:192 - Loading lines...
-    2024-11-25 16:35:16.061 | SUCCESS  | simfleet.simulator:gather_batch:258 - All agents gathered
-    2024-11-25 16:35:16.292 | INFO     | simfleet.simulator:setup:133 - Simulator agent running
-    2024-11-25 16:35:16.295 | INFO     | simfleet.simulator:setup:151 - Web interface running at http://localhost:9000/app
-
-
-    ^C
-
-    2024-11-25 16:36:26.108 | INFO     | simfleet.simulator:stop:258 -
-    Terminating... (17.3 seconds elapsed)
+* :doc:`advanced-config` describes the scenario file, the other services and the options of the command.
+* :doc:`metrics` explains the events and the metrics.

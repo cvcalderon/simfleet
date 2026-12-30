@@ -1,0 +1,55 @@
+{
+    "simulation_name": "taxis",
+    "coords": [39.4710, -0.3640],
+    "zoom": 14,
+    "max_time": 180,
+    "fleets": [
+        {
+            "name": "fleet1",
+            "class": "simfleet.common.agents.fleetmanager.FleetManagerAgent",
+            "fleet_type": "taxi"
+        }
+    ],
+    "transports": [
+        {
+            "name": "taxi1",
+            "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
+            "fleet_type": "taxi",
+            "registration": {"fleet": "fleet1", "presence": true},
+            "position": [39.4669, -0.3772],
+            "speed": 500
+        },
+        {
+            "name": "taxi2",
+            "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
+            "fleet_type": "taxi",
+            "registration": {"fleet": "fleet1", "presence": true},
+            "position": [39.4748, -0.3590],
+            "speed": 500
+        }
+    ],
+    "customers": [
+        {
+            "name": "customer1",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "taxi",
+            "position": [39.4704, -0.3768],
+            "destination": [39.4807, -0.3416]
+        },
+        {
+            "name": "customer2",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "taxi",
+            "position": [39.4792, -0.3646],
+            "destination": [39.4561, -0.3546]
+        },
+        {
+            "name": "customer3",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "taxi",
+            "position": [39.4615, -0.3667],
+            "destination": [39.4853, -0.3770],
+            "delay": 5
+        }
+    ]
+}

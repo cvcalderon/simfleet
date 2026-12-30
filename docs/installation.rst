@@ -1,51 +1,65 @@
-.. highlight:: shell
-
 ============
 Installation
 ============
 
+SimFleet needs Python 3.11, 3.12, 3.13 or 3.14. We recommend installing it in a virtual environment, which keeps its
+packages apart from the rest of your system.
 
-Stable release
---------------
+Create the environment and activate it on Linux or macOS:
 
-To install SimFleet, run this command in your terminal:
+.. code-block:: bash
 
-.. code-block:: console
+    python3 -m venv simfleet-env
+    source simfleet-env/bin/activate
 
-    $ pip install simfleet
+On Windows:
 
-This is the preferred method to install SimFleet, as it will always install the most recent stable release.
+.. code-block:: bat
 
-If you don't have `pip`_ installed, this `Python installation guide`_ can guide
-you through the process.
+    python -m venv simfleet-env
+    simfleet-env\Scripts\activate
 
-.. _pip: https://pip.pypa.io
-.. _Python installation guide: http://docs.python-guide.org/en/latest/starting/installation/
+Install SimFleet
+================
 
+Install the latest release:
 
-From sources
-------------
+.. code-block:: bash
 
-The sources for SimFleet can be downloaded from the `Github repo`_.
+    pip install simfleet
 
-You can either clone the public repository:
+To use the development version instead, install it from the sources:
 
-.. code-block:: console
+.. code-block:: bash
 
-    $ git clone git://github.com/javipalanca/simfleet
+    git clone https://github.com/javipalanca/simfleet.git
+    cd simfleet
+    pip install .
 
-Or download the `tarball`_:
+Check the installation
+======================
 
-.. code-block:: console
+.. code-block:: bash
 
-    $ curl  -OL https://github.com/javipalanca/simfleet/tarball/master
+    simfleet --help
 
-Once you have a copy of the source, you can install it with:
+You should see the options of the command. If ``--xmpp`` is not one of them, you have an older version than the one
+described in this manual.
 
-.. code-block:: console
+What a simulation needs
+=======================
 
-    $ python setup.py install
+SimFleet uses three services while it runs. You do not have to install any of them to start:
 
+* An **XMPP server**, for the messages between the agents. The option ``--xmpp embedded`` starts one with the
+  simulation. Without it, SimFleet connects to a server that is already running.
+* An **OSRM server**, for the routes through the streets. By default, it is the public server of the OSRM project.
+* The **map** of the web page, from OpenStreetMap.
 
-.. _Github repo: https://github.com/javipalanca/simfleet
-.. _tarball: https://github.com/javipalanca/simfleet/tarball/master
+The routes and the map need an internet connection.
+
+.. note::
+    The public OSRM server is shared by many people: use it for small tests. For larger simulations, run your own
+    OSRM server and write its address in the ``route_host`` field of the scenario.
+
+Now run your first simulation with the :doc:`quickstart`.
