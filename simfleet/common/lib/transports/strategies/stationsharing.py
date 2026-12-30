@@ -1,8 +1,6 @@
 import json
 
 from loguru import logger
-from spade.behaviour import State
-from spade.message import Message
 
 from simfleet.communications.protocol import (
     ACCEPT_PERFORMATIVE,
@@ -10,7 +8,6 @@ from simfleet.communications.protocol import (
     PROPOSE_PERFORMATIVE,
     REFUSE_PERFORMATIVE,
     REGISTER_PROTOCOL,
-    REQUEST_PERFORMATIVE,
     REQUEST_PROTOCOL,
 )
 
@@ -29,157 +26,7 @@ from simfleet.utils.status import (
     TRANSPORT_WAITING,
     TRANSPORT_WAITING_FOR_STATION_APPROVAL,
 )
-
-
-# ==================================================================
-# ---------------------- Strategy Behaviour ------------------------
-# ==================================================================
-
-
-class StationSharingStrategyBehaviour(State):
-    """
-    Base SPADE State shared by the StationSharing transport FSM.
-
-    The vehicle takes part in a trip that the customer started. The customer
-    creates the service, emits ``service_requested`` and ``service_assigned``,
-    and closes the trip with ``service_completed`` or ``service_failed``.
-
-    The vehicle stores the same identifiers in ``self.agent.get("service")`` and
-    emits:
-
-    - ``service_started`` when the assigned customer asks for the trip;
-    - ``movement_completed`` with ``phase="service"`` on arrival at the
-      destination station.
-
-    A successful registration at the destination station ends the vehicle's part
-    of the trip. The customer's trip may still go on with a final walk.
-
-    State registration and transitions belong to
-    FSMStationSharingStrategyBehaviour.
-    """
-
-    async def on_start(self):
-        logger.debug(
-            "Strategy {} started in station-sharing transport [{}]".format(
-                type(self).__name__,
-                self.agent.name
-            )
-        )
-
-    async def inform_customer(
-        self,
-        customer_id,
-        performative,
-        content
-    ):
-        """
-        Send a StationSharing service message to the active customer.
-
-        Messages use REQUEST_PROTOCOL and the given performative. The identifiers of
-        the active service are added to the content.
-
-        Args:
-            customer_id: StationSharing customer JID.
-            performative: SPADE/FIPA performative to send.
-            content (dict | None): Service-status or failure payload.
-        """
-        msg = Message()
-
-        msg.to = str(
-            customer_id
-        )
-
-        msg.set_metadata(
-            "protocol",
-            REQUEST_PROTOCOL
-        )
-
-        msg.set_metadata(
-            "performative",
-            performative
-        )
-
-        content = dict(content or {})
-        if content.get("status") == CUSTOMER_IN_DEST:
-            content["location"] = self.agent.get_position()
-        msg.body = json.dumps(dict(content, **self.agent.get("service")))
-
-        await self.send(
-            msg
-        )
-
-    async def send_station_registration(
-        self,
-        station_id
-    ):
-        """
-        Ask a station to register this StationSharing vehicle.
-
-        The request uses REGISTER_PROTOCOL / REQUEST_PERFORMATIVE and carries the
-        vehicle name, JID and fleet type. When a service is active, its identifiers
-        are added to the content.
-
-        It is used for the normal registration at the destination station and for the
-        return to the origin station after a route failure. It emits no event.
-
-        Args:
-            station_id: Target sharing-station JID.
-        """
-        content = {
-            "name": self.agent.name,
-            "jid": str(self.agent.jid),
-            "fleet_type": self.agent.fleet_type,
-        }
-        service = self.agent.get("service")
-        if service is not None:
-            content.update(service)
-
-        msg = Message()
-
-        msg.to = str(
-            station_id
-        )
-
-        msg.set_metadata(
-            "protocol",
-            REGISTER_PROTOCOL
-        )
-
-        msg.set_metadata(
-            "performative",
-            REQUEST_PERFORMATIVE
-        )
-
-        msg.body = json.dumps(
-            content
-        )
-
-        await self.send(
-            msg
-        )
-
-        logger.debug(
-            "Agent[{}]: Requested registration in station [{}].".format(
-                self.agent.name,
-                station_id
-            )
-        )
-
-    async def run(self):
-        """
-        Execute the concrete StationSharing transport FSM state.
-
-        Raises:
-            NotImplementedError: When a concrete state does not implement
-                execution.
-        """
-        raise NotImplementedError
-
-
-# ==================================================================
-# -------------------------End Behaviour----------------------------
-# ==================================================================
-
+from simfleet.common.lib.transports.models.stationsharing import StationSharingStrategyBehaviour
 
 
 ################################################################

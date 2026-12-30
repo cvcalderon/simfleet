@@ -5,7 +5,7 @@ from asyncio import CancelledError
 from loguru import logger
 
 from spade.template import Template
-from spade.behaviour import CyclicBehaviour
+from spade.behaviour import CyclicBehaviour, State
 from spade.message import Message
 
 from simfleet.common.agents.transport import (
@@ -18,7 +18,10 @@ from simfleet.communications.protocol import (
     REQUEST_PERFORMATIVE,
     INFORM_PERFORMATIVE,
     CANCEL_PERFORMATIVE,
+    ACCEPT_PERFORMATIVE,
+    REFUSE_PERFORMATIVE,
 )
+from simfleet.utils.helpers import distance_in_meters
 
 
 class PublicTransportAgent(
@@ -1260,3 +1263,517 @@ class PublicTransportPatternBehaviour(
                     exc
                 )
             )
+
+
+class PublicTransportStrategyBehaviour(
+    State
+):
+    """
+    Base SPADE State shared by the PublicTransport vehicle FSM.
+
+    A PublicTransport vehicle may carry passengers of several independent
+    door-to-door services at the same time. It keeps no service of its own:
+    ``current_customer`` stores the ``service_id`` and ``boarding_key`` of each
+    onboard passenger, and the other identifiers are the passenger and the
+    vehicle themselves.
+
+    Each accepted boarding emits one ``service_assigned`` event for the
+    passenger's service. A journey with transfers therefore has several
+    ``service_assigned`` events with the same ``service_id``, one per vehicle.
+
+    The vehicle also emits one ``movement_completed`` event for every
+    stop-to-stop segment, with route metadata, onboard passengers and capacity.
+    The segment is emitted once for the vehicle, not once per passenger.
+
+    The class also provides customer boarding, alighting and stop
+    notifications. Concrete operational states and transitions belong to
+    FSMPublicTransportStrategyBehaviour.
+    """
+
+    async def on_start(
+        self
+    ):
+
+        logger.debug(
+            "Strategy {} started in public transport {}".format(
+                type(self).__name__,
+                self.agent.name
+            )
+        )
+
+    def get_customers_from_current_stop(
+        self
+    ):
+        """
+        Return onboard customers whose requested alighting stop is the current
+        stop.
+
+        Returns:
+            list: Customer identifiers scheduled to leave the vehicle here.
+        """
+        result = []
+
+        current_customers = (
+            self.agent.get(
+                "current_customer"
+            )
+        )
+
+        for customer_id, data in (
+            current_customers.items()
+        ):
+
+            if data.get(
+                "dest"
+            ) == self.agent.current_stop:
+
+                result.append(
+                    customer_id
+                )
+
+        return result
+
+    async def drop_customers(
+        self
+    ):
+        """
+        Alight every onboard customer whose destination is the current stop.
+
+        Each customer receives an INFORM_PERFORMATIVE ``public_transport_arrival``
+        message with its ``boarding_key`` and the service identifiers taken from
+        ``current_customer``.
+
+        The customer is removed from the vehicle and one unit of capacity is
+        restored.
+
+        The vehicle emits no ``service_completed``: the customer is responsible for
+        transfers, the final walk and the outcome of the whole journey.
+        """
+        customers = (
+            self.get_customers_from_current_stop()
+        )
+
+        for customer_id in customers:
+            logger.info(
+                "Transport {} dropping customer {} at stop {}".format(
+                    self.agent.name,
+                    customer_id,
+                    self.agent.current_stop
+                )
+            )
+
+            passenger = self.agent.get("current_customer")[customer_id]
+
+            content = {
+                "request_type":
+                    "public_transport_arrival",
+
+                "vehicle_id":
+                    str(
+                        self.agent.jid
+                    ),
+
+                "pattern_id":
+                    self.agent.pattern_id,
+
+                "stop":
+                    self.agent.current_stop,
+                "boarding_key": passenger["boarding_key"],
+                "service_id": passenger["service_id"],
+                "modality": "public_transport",
+                "user_id": self.agent.bare_jid(customer_id),
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+            }
+
+            msg = Message()
+
+            msg.to = str(
+                customer_id
+            )
+
+            msg.set_metadata(
+                "protocol",
+                REQUEST_PROTOCOL
+            )
+
+            msg.set_metadata(
+                "performative",
+                INFORM_PERFORMATIVE
+            )
+
+            msg.body = json.dumps(
+                content
+            )
+
+            await self.send(
+                msg
+            )
+
+            self.agent.remove_customer_in_transport(
+                customer_id
+            )
+
+            self.agent.current_capacity += 1
+
+    async def inform_stop_arrival(
+        self
+    ):
+        """
+        Notify the current PublicTransport stop that this vehicle has arrived.
+
+        The operational notification contains vehicle ID, Pattern, stop, and
+        current free capacity.
+
+        It is stop-infrastructure communication and does not belong to one
+        passenger ``service_id``.
+
+        Missing stop JID is logged and the notification is skipped.
+        """
+        stop_jid = (
+            self.agent.get_stop_jid(
+                self.agent.current_stop
+            )
+        )
+
+        if stop_jid is None:
+
+            logger.error(
+                "Transport {} cannot find JID for stop {}".format(
+                    self.agent.name,
+                    self.agent.current_stop
+                )
+            )
+
+            return
+
+        content = {
+            "request_type":
+                "public_transport_vehicle_arrival",
+
+            "vehicle_id":
+                str(
+                    self.agent.jid
+                ),
+
+            "pattern_id":
+                self.agent.pattern_id,
+
+            "stop":
+                self.agent.current_stop,
+
+            "free_capacity":
+                self.agent.current_capacity,
+        }
+
+        msg = Message()
+
+        msg.to = str(
+            stop_jid
+        )
+
+        msg.set_metadata(
+            "protocol",
+            REQUEST_PROTOCOL
+        )
+
+        msg.set_metadata(
+            "performative",
+            INFORM_PERFORMATIVE
+        )
+
+        msg.body = json.dumps(
+            content
+        )
+
+        await self.send(
+            msg
+        )
+
+    async def inform_stop_customer_boarded(
+        self,
+        customer_id
+    ):
+        """
+        Inform the current stop that one waiting customer boarded this vehicle.
+
+        The notification lets stop infrastructure update its Pattern queue using
+        customer identity and ``pattern_id``.
+
+        It is operational stop communication rather than a canonical passenger
+        service event.
+
+        Args:
+            customer_id: Customer that successfully boarded.
+        """
+        stop_jid = (
+            self.agent.get_stop_jid(
+                self.agent.current_stop
+            )
+        )
+
+        if stop_jid is None:
+            return
+
+        msg = Message()
+
+        msg.to = str(
+            stop_jid
+        )
+
+        msg.set_metadata(
+            "protocol",
+            REQUEST_PROTOCOL
+        )
+
+        msg.set_metadata(
+            "performative",
+            INFORM_PERFORMATIVE
+        )
+
+        msg.body = json.dumps(
+            {
+                "request_type":
+                    "public_transport_customer_boarded",
+
+                "customer_id":
+                    str(
+                        customer_id
+                    ),
+
+                "pattern_id":
+                    self.agent.pattern_id,
+            }
+        )
+
+        await self.send(
+            msg
+        )
+
+    async def accept_customer(
+        self,
+        customer_id,
+        content
+    ):
+        """
+        Complete one valid PublicTransport boarding acceptance.
+
+        The customer is added to ``current_customer`` with the current stop as
+        origin, its requested alighting stop as destination, its ``service_id`` and
+        its ``boarding_key``. Free capacity is decreased by one.
+
+        ``service_assigned`` is emitted for this boarding.
+
+        REQUEST_PROTOCOL / ACCEPT_PERFORMATIVE returns the request with the
+        ``boarding_key`` to the customer, the stop is informed that this customer
+        has boarded, and updated vehicle Presence is published.
+
+        Args:
+            customer_id: Boarding customer JID.
+            content (dict): Validated boarding-request payload.
+
+        Returns:
+            bool: True when boarding acceptance completed successfully.
+        """
+        destination_stop = (
+            content.get(
+                "destination_stop"
+            )
+        )
+
+        service_id = content.get(
+            "service_id"
+        )
+
+        logger.info(
+            "Transport {} accepted customer {} from {} to {}".format(
+                self.agent.name,
+                customer_id,
+                self.agent.current_stop,
+                destination_stop
+            )
+        )
+
+        boarding_key = content.get(
+            "boarding_key"
+        )
+
+        if boarding_key is None:
+            boarding_key = "{}:{}:{}:{}".format(
+                content.get("leg_index"),
+                self.agent.pattern_id,
+                self.agent.current_stop,
+                destination_stop,
+            )
+
+        self.agent.add_customer_in_transport(
+            customer_id,
+            origin=self.agent.current_stop,
+            dest=destination_stop,
+            service_id=service_id,
+            boarding_key=boarding_key,
+        )
+        self.agent.current_capacity -= 1
+
+        # Event: service_assigned
+        self.agent.events_store.emit(
+            event_type="service_assigned",
+            details={
+                "modality": "public_transport",
+                "service_id": service_id,
+                "user_id": self.agent.bare_jid(customer_id),
+                "transport_id": self.agent.bare_jid(self.agent.jid),
+                "pattern_id": self.agent.pattern_id,
+                "route_id": self.agent.route_id,
+                "mode": self.agent.mode,
+                "origin_stop": self.agent.current_stop,
+                "destination_stop": destination_stop,
+                "leg_index": content.get("leg_index"),
+            },
+        )
+
+        reply = Message()
+
+        reply.to = str(
+            customer_id
+        )
+
+        reply.set_metadata(
+            "protocol",
+            REQUEST_PROTOCOL
+        )
+
+        reply.set_metadata(
+            "performative",
+            ACCEPT_PERFORMATIVE
+        )
+
+        reply.body = json.dumps(
+            dict(content, boarding_key=boarding_key)
+        )
+
+        await self.send(
+            reply
+        )
+
+        await self.inform_stop_customer_boarded(
+            customer_id
+        )
+
+        self.agent.publish_public_transport_presence()
+
+        return True
+
+    async def reject_customer(
+        self,
+        customer_id,
+        content
+    ):
+        """
+        Refuse one PublicTransport boarding request.
+
+        The original request payload, which already carries the customer's service
+        identifiers, is returned with REFUSE_PERFORMATIVE. The customer may then wait
+        for another compatible vehicle with the same service.
+
+        Args:
+            customer_id: Customer JID.
+            content (dict | None): Original boarding-request payload.
+
+        Returns:
+            bool: True after the refusal message is sent.
+        """
+        logger.info(
+            "Transport {} rejected customer {}".format(
+                self.agent.name,
+                customer_id
+            )
+        )
+
+        reply_content = dict(
+            content or {}
+        )
+
+        reply = Message()
+
+        reply.to = str(
+            customer_id
+        )
+
+        reply.set_metadata(
+            "protocol",
+            REQUEST_PROTOCOL
+        )
+
+        reply.set_metadata(
+            "performative",
+            REFUSE_PERFORMATIVE
+        )
+
+        reply.body = json.dumps(
+            reply_content
+        )
+
+        await self.send(
+            reply
+        )
+
+        return True
+
+    def get_segment_distance(
+        self,
+        origin_stop,
+        destination_stop,
+        route_distance=None,
+    ):
+        """
+        Resolve the completed distance for one PublicTransport stop-to-stop segment.
+
+        An explicit routed distance has priority.
+
+        Otherwise the helper falls back to geographic distance between configured
+        stop positions.
+
+        Args:
+            origin_stop: Segment origin stop identifier.
+            destination_stop: Segment destination stop identifier.
+            route_distance: Optional routed distance in metres.
+
+        Returns:
+            float | None: Segment distance in metres, or None when stop identifiers
+            are missing.
+        """
+        if (
+            origin_stop is None
+            or destination_stop is None
+        ):
+            return None
+
+        if route_distance is not None:
+            return float(
+                route_distance
+            )
+
+        origin_position = (
+            self.agent.get_stop_position(
+                origin_stop
+            )
+        )
+
+        destination_position = (
+            self.agent.get_stop_position(
+                destination_stop
+            )
+        )
+
+        if (
+            origin_position is None
+            or destination_position is None
+        ):
+            return 0.0
+
+        return float(
+            distance_in_meters(
+                origin_position,
+                destination_position
+            )
+        )

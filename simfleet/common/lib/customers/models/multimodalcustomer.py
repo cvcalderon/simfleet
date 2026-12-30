@@ -1,5 +1,7 @@
 """Default customer composition for sequential multimodal mobility."""
 
+from spade.behaviour import State
+
 from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
 from simfleet.common.mixins.customer.multimodal import MultiModalMixin
 from simfleet.common.mixins.customer.taxi import TaxiMixin
@@ -50,3 +52,14 @@ class MultiModalCustomerAgent(
         self._init_multimodal_state()
 
 
+class MultiModalState(State):
+    """
+    Base state for the multimodal FSM.
+
+    SPADE reuses State instances across FSM transitions, so the
+    previous next_state must be cleared before each execution.
+    """
+
+    async def on_start(self):
+        """Clear the previous transition before reusing this state."""
+        self.next_state = None

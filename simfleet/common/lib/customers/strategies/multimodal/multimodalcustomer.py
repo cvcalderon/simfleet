@@ -1,7 +1,4 @@
-from spade.behaviour import (
-    FSMBehaviour,
-    State,
-)
+from spade.behaviour import FSMBehaviour
 
 from simfleet.common.mixins.customer.multimodal import ModalResult, MultiModalMixin
 
@@ -9,6 +6,7 @@ import asyncio
 
 from simfleet.communications.protocol import MULTIMODAL_CONTROL_PROTOCOL
 from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
+from simfleet.common.lib.customers.models.multimodalcustomer import MultiModalState
 
 # ==================================================================
 # --------------------- Multimodal states --------------------------
@@ -19,17 +17,6 @@ WAIT_MODALITY = "WAIT_MODALITY"
 WAIT_DESTINATION = "WAIT_DESTINATION"
 
 
-class MultiModalState(State):
-    """
-    Base state for the multimodal FSM.
-
-    SPADE reuses State instances across FSM transitions, so the
-    previous next_state must be cleared before each execution.
-    """
-
-    async def on_start(self):
-        """Clear the previous transition before reusing this state."""
-        self.next_state = None
 
 class PrepareModalityState(MultiModalState):
     """Launch the current step of the default ordered itinerary."""

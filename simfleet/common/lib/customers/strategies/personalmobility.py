@@ -11,15 +11,14 @@ from typing import Literal
 
 from loguru import logger
 from pydantic import BaseModel
-from spade.behaviour import State
 from spade_llm import LLMTool
 
+from simfleet.common.lib.customers.models.personalmobility import PersonalMobilityCustomerStrategyBehaviour
 from simfleet.common.lib.customers.strategyprofiles import StrategyProfile
 from simfleet.common.mixins.llm import LLMMixin
 from simfleet.common.mixins.movable import MovableMixin
 from simfleet.utils.abstractstrategies import FSMSimfleetBehaviour
 from simfleet.utils.helpers import AlreadyInDestination
-from simfleet.utils.routing import request_route_to_server
 from simfleet.utils.status import (
     CUSTOMER_WAITING_TO_MOVE,
     CUSTOMER_MOVING_TO_DEST,
@@ -44,32 +43,10 @@ class ModeDecision(BaseModel):
     reason: str
 
 
-class PersonalMobilityCustomerStrategyBehaviour(State):
-    """Common operations of the personal mobility states."""
+class PersonalMobilityWaitingToMoveState(PersonalMobilityCustomerStrategyBehaviour):
+    """Estimate the routes, choose the mode and start moving."""
 
     system_prompt = SYSTEM_PROMPT
-
-    async def compute_mode_options(self):
-        """Estimate the route of each available mode (the failed ones are left out)."""
-        agent = self.agent
-        origin, destination = agent.get("current_pos"), agent.get_target_position()
-
-        async def estimate(mode):
-            path, distance, duration = await request_route_to_server(
-                origin, destination, agent.route_host, agent.mode_profiles[mode]
-            )
-            if path is None:
-                return None
-            if mode == "foot" and not agent.can_walk(destination):
-                return None
-            return {
-                "mode": mode,
-                "distance_km": round(distance / 1000, 2),
-                "duration_min": round(duration / 60, 1),
-            }
-
-        options = await asyncio.gather(*(estimate(mode) for mode in agent.available_modes))
-        agent.mode_options = [option for option in options if option is not None]
 
     def build_question(self):
         """Question for the LLM: persona, trip context and feasible modes."""
@@ -104,18 +81,6 @@ class PersonalMobilityCustomerStrategyBehaviour(State):
                 else "The LLM chose a mode that is not feasible: {}.".format(decision.mode)
             )
 
-    def emit(self, event_type, **details):
-        self.agent.events_store.emit(event_type=event_type, details={
-            "persona_id": self.agent.persona.get("id"), **details
-        })
-
-    def fail(self, reason):
-        self.agent.failure_reason = reason
-        self.set_next_state(CUSTOMER_JOURNEY_FAILED)
-
-
-class PersonalMobilityWaitingToMoveState(PersonalMobilityCustomerStrategyBehaviour):
-    """Estimate the routes, choose the mode and start moving."""
 
     async def on_start(self):
         self.agent.status = CUSTOMER_WAITING_TO_MOVE

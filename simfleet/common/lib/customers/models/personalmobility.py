@@ -1,5 +1,11 @@
+import asyncio
+
+from spade.behaviour import State
+
 from simfleet.common.lib.customers.models.pedestrian import PedestrianAgent
 from simfleet.common.mixins.llm import LLMMixin
+from simfleet.utils.routing import request_route_to_server
+from simfleet.utils.status import CUSTOMER_JOURNEY_FAILED
 
 MODES = ("foot", "bike", "car")
 
@@ -71,3 +77,44 @@ class PersonalMobilityCustomerAgent(PedestrianAgent, LLMMixin):
         self.decision_source = None
         self.decision_reason = None
         self.failure_reason = None
+
+
+class PersonalMobilityCustomerStrategyBehaviour(State):
+    """
+    Base SPADE State shared by the personal mobility customer FSM.
+
+    Operations of the customer that any strategy can use: estimating the route
+    of each available mode, emitting events and failing the trip. How the mode
+    is chosen belongs to the strategy.
+    """
+
+    async def compute_mode_options(self):
+        """Estimate the route of each available mode (the failed ones are left out)."""
+        agent = self.agent
+        origin, destination = agent.get("current_pos"), agent.get_target_position()
+
+        async def estimate(mode):
+            path, distance, duration = await request_route_to_server(
+                origin, destination, agent.route_host, agent.mode_profiles[mode]
+            )
+            if path is None:
+                return None
+            if mode == "foot" and not agent.can_walk(destination):
+                return None
+            return {
+                "mode": mode,
+                "distance_km": round(distance / 1000, 2),
+                "duration_min": round(duration / 60, 1),
+            }
+
+        options = await asyncio.gather(*(estimate(mode) for mode in agent.available_modes))
+        agent.mode_options = [option for option in options if option is not None]
+
+    def emit(self, event_type, **details):
+        self.agent.events_store.emit(event_type=event_type, details={
+            "persona_id": self.agent.persona.get("id"), **details
+        })
+
+    def fail(self, reason):
+        self.agent.failure_reason = reason
+        self.set_next_state(CUSTOMER_JOURNEY_FAILED)
