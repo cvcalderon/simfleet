@@ -42,10 +42,6 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
     Attributes:
         METRICS_MODALITY (str): Modality of the service, set by each family
             (``taxi``, ``delivery`` or ``electric_taxi``).
-
-    Methods:
-        run(): The main coroutine responsible for the strategy's execution. It listens for messages
-               and reacts based on the agent's current status and the message's performative.
     """
 
     METRICS_MODALITY = None
