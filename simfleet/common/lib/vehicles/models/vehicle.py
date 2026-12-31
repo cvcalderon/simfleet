@@ -199,11 +199,8 @@ class VehicleAgent(MovableMixin, GeoLocatedAgent):
 
     def set_available(self):
         """
-        Advertise the vehicle as available when Presence registration is enabled.
+        Advertise the vehicle as available to its FleetManager.
         """
-
-        if not self.get_registration_presence():
-            return
 
         self.publish_presence(
             presence_type=PresenceType.AVAILABLE,
@@ -212,11 +209,8 @@ class VehicleAgent(MovableMixin, GeoLocatedAgent):
 
     def set_busy(self):
         """
-        Advertise the vehicle as busy when Presence registration is enabled.
+        Advertise the vehicle as busy to its FleetManager.
         """
-
-        if not self.get_registration_presence():
-            return
 
         self.publish_presence(
             presence_type=PresenceType.AVAILABLE,
@@ -229,7 +223,7 @@ class VehicleAgent(MovableMixin, GeoLocatedAgent):
         Serialize the vehicle state used by the simulator and frontend.
 
         Extends the geolocated-agent representation with destination, travelled
-        distance, animation speed, and current route path.
+        distance, speed in km/h, and current route path.
 
         Returns:
             dict: Serializable vehicle state.
@@ -240,7 +234,7 @@ class VehicleAgent(MovableMixin, GeoLocatedAgent):
             if self.dest
             else None,
             "distance": "{0:.2f}".format(self.total_route_distance),
-            "speed": float("{0:.2f}".format(self.animation_speed)) if self.animation_speed else None,
+            "speed": self.get("speed_in_kmh"),
             "path": self.get("path"),
         })
         return data

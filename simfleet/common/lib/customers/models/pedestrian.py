@@ -19,6 +19,10 @@ class PedestrianAgent(MovableMixin, CustomerAgent):
     The configured strategy declares its own protocols, while the inherited
     TravelBehaviour handles TRAVEL_PROTOCOL position updates.
     """
+
+    # Speed (km/h) used when the scenario does not give one
+    default_speed = 80
+
     def __init__(self, agentjid, password):
         """
         Initialize customer and pedestrian-movement state.

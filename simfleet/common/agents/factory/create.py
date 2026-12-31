@@ -360,7 +360,7 @@ class TransportFactory(Factory):
         # Additional attributes
         agent.set_initial_position(position)
 
-        if capacity:
+        if capacity is not None or hasattr(agent, "set_capacity"):
             agent.set_capacity(capacity)
 
         if speed:

@@ -33,6 +33,9 @@ class MovableMixin:
     SPADE behaviour management, and ``set_position()``.
     """
 
+    # Speed (km/h) used when the scenario does not give one
+    default_speed = 500
+
     def __init__(self):
         """
         Initialize movement, route, speed, and accumulated route metrics.
@@ -42,7 +45,7 @@ class MovableMixin:
         self.set("path", None)
         self.chunked_path = None
         self.animation_speed = ONESECOND_IN_MS
-        self.set("speed_in_kmh", None)
+        self.set("speed_in_kmh", self.default_speed)
         self.dest = None
 
         self.last_route_distance = 0.0

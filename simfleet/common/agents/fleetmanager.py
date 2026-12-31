@@ -358,7 +358,8 @@ class ResourceRegistrationForFleetBehaviour(CyclicBehaviour):
 
     A resource is accepted only when its declared fleet type matches the
     FleetManager fleet type. Accepted resources are stored in
-    ``fleet_resources`` and subscribed through XMPP Presence.
+    ``fleet_resources``. A resource registered with ``presence`` enabled then
+    subscribes to the FleetManager through XMPP Presence.
     """
     async def on_start(self):
         """Log the start of fleet-resource registration handling."""
@@ -495,7 +496,7 @@ class ResourceRegistrationForFleetBehaviour(CyclicBehaviour):
 
         ``REQUEST_PERFORMATIVE``
             A fleet resource requests registration. Matching fleet types are
-            stored, subscribed through Presence, and accepted.
+            stored and accepted.
 
         ``ACCEPT_PERFORMATIVE``
             The DirectoryAgent confirms registration of this FleetManager.
@@ -518,7 +519,6 @@ class ResourceRegistrationForFleetBehaviour(CyclicBehaviour):
                     content = json.loads(msg.body)
                     if content["fleet_type"] == self.agent.fleet_type:
                         self.add_resource(content)
-                        self.agent.subscribe_to_presence(content["jid"])
                         await self.accept_registration(msg.sender)
                         logger.debug(
                             "Registration in the {} fleet to {}".format(self.agent.name,content.get("name"))

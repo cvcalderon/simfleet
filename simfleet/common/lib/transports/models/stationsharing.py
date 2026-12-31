@@ -30,6 +30,9 @@ class StationSharingAgent(TransportAgent):
     # Icon category used when the scenario does not give one
     default_icon = "bike"
 
+    # Speed (km/h) used when the scenario does not give one
+    default_speed = 150
+
     def __init__(self, agentjid, password):
         """
         Initialize station-sharing transfer context.

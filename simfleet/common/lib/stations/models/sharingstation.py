@@ -290,9 +290,6 @@ class SharingStationAgent(ServiceStationAgent):
         if not self.registration:
             return
 
-        if not self.get_registration_presence():
-            return
-
         self.set_agent_presence(
             status=json.dumps(
                 self.get_presence_status()

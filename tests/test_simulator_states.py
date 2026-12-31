@@ -133,6 +133,21 @@ def test_repeated_agent_names_are_an_error(simulator):
     simulator.config["customers"].append({"name": "taxi_2"})
     with pytest.raises(SimulationError, match='two agents have the same name "taxi_2"'):
         simulator.check_agent_names()
+    simulator.config["customers"][-1]["name"] = "customer 2"
+    with pytest.raises(SimulationError, match='the name "customer 2" is not valid'):
+        simulator.check_agent_names()
+
+
+def test_agents_need_a_fleet_of_the_scenario(simulator):
+    taxi = {"name": "taxi_1", "fleet_type": "taxi", "registration": {"fleet": "fleet_1"}}
+    simulator.config["transports"][:] = [taxi]
+    with pytest.raises(SimulationError, match='the fleet "fleet_1" is not in the scenario'):
+        simulator.check_fleets()
+    simulator.config["fleets"].append({"name": "fleet_1", "fleet_type": "taxi"})
+    simulator.check_fleets()
+    simulator.config["customers"][0]["fleet_type"] = "delivery"
+    with pytest.raises(SimulationError, match='no fleet of the scenario has the fleet_type "delivery"'):
+        simulator.check_fleets()
 
 
 def test_agent_creation_error_names_the_agent(simulator):

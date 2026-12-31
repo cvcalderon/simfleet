@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import math
+import re
 import sys
 import threading
 import time
@@ -56,6 +57,9 @@ STOPPED_BEFORE_RUN = "stopped before run"
 
 # Maximum number of routes sent in one request of the web interface
 MAX_ROUTES = 300
+
+# Characters that the name of an XMPP account cannot have
+INVALID_IN_NAMES = r"""[\s"&'/:<>@]"""
 
 
 class SimulationError(Exception):
@@ -156,6 +160,7 @@ class SimulatorAgent(Agent):
             config.customer_strategy,
             config.station_strategy,
             config.vehicle_strategy,
+            config.stop_strategy,
         )
 
         self.metrics_class = {}
@@ -278,6 +283,7 @@ class SimulatorAgent(Agent):
         """
         logger.info("Loading scenario...")
         self.check_agent_names()
+        self.check_fleets()
 
         # Fleet managers are started before the other agents, which register with them.
         managers = await self.create_agents(
@@ -304,10 +310,10 @@ class SimulatorAgent(Agent):
 
     def check_agent_names(self):
         """
-        Checks that no two agents of the scenario have the same name (their XMPP accounts would be the same).
+        Checks that the names of the agents are valid XMPP accounts and that no two agents have the same one.
 
         Raises:
-            SimulationError: if a name is repeated.
+            SimulationError: if a name is not valid or is repeated.
         """
         names = set()
         for key in ("fleets", "stations", "stops", "transports", "vehicles", "customers"):
@@ -315,9 +321,50 @@ class SimulatorAgent(Agent):
                 name = agent.get("id") if key == "stops" else agent.get("name")
                 if name is None:
                     continue
-                if name in names:
+                if re.search(INVALID_IN_NAMES, str(name)):
+                    raise SimulationError(
+                        'the name "{}" is not valid: it cannot have spaces or any of " & \' / : < > @'.format(name)
+                    )
+                if str(name).lower() in names:
                     raise SimulationError('two agents have the same name "{}"'.format(name))
-                names.add(name)
+                names.add(str(name).lower())
+
+    def check_fleets(self):
+        """
+        Checks that the agents belong to a fleet of the scenario and share its type. Otherwise the
+        simulation would wait for them forever, or their customers would never be served.
+
+        Raises:
+            SimulationError: if an agent has no fleet, or it is not in the scenario or has another type.
+        """
+        types = {fleet.get("name"): fleet.get("fleet_type") for fleet in self.config["fleets"]}
+        stations = {station.get("name") for station in self.config["stations"]}
+        for key in ("stations", "stops", "transports", "vehicles"):
+            for agent in self.config[key]:
+                label = '{} "{}"'.format(key[:-1], agent.get("id") if key == "stops" else agent.get("name"))
+                fleet, _, domain = str((agent.get("registration") or {}).get("fleet") or "").partition("@")
+                if not fleet:
+                    if key == "transports":
+                        raise SimulationError('{}: missing field "registration", with its "fleet"'.format(label))
+                    continue
+                if domain not in ("", self.config.host) or fleet in stations:
+                    continue
+                if fleet not in types:
+                    raise SimulationError('{}: the fleet "{}" is not in the scenario'.format(label, fleet))
+                if key != "stations" and agent.get("fleet_type") != types[fleet]:
+                    raise SimulationError(
+                        '{}: its fleet_type is "{}", but that of "{}" is "{}"'.format(
+                            label, agent.get("fleet_type"), fleet, types[fleet]
+                        )
+                    )
+        for customer in self.config["customers"]:
+            fleet_type = customer.get("fleet_type")
+            if fleet_type is not None and fleet_type not in types.values():
+                raise SimulationError(
+                    'customer "{}": no fleet of the scenario has the fleet_type "{}"'.format(
+                        customer.get("name"), fleet_type
+                    )
+                )
 
     async def create_agents(self, category, agents, create_batch):
         """
@@ -1642,6 +1689,7 @@ class SimulatorAgent(Agent):
             name=name,
             password=password,
             class_=class_,
+            default_strategy=self.default_strategies["stop"],
             simulatorjid=self.simulatorjid,
             strategy=strategy,
             jid_directory=self.get_directory().jid,

@@ -222,6 +222,16 @@ class AlreadyInDestination(Exception):
     pass
 
 
+def safe_name(simulation_name):
+    """
+    Returns the name of the simulation without spaces or symbols, for its folder and its XMPP account.
+
+    Args:
+        simulation_name (str): name of the simulation (may be None).
+    """
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", simulation_name or "").strip("_.") or "simulation"
+
+
 def create_run_dir(results_dir, simulation_name):
     """
     Creates the folder of a new simulation run, ``<results_dir>/<name>_<date>/``.
@@ -234,9 +244,7 @@ def create_run_dir(results_dir, simulation_name):
     Returns:
         Path: the folder created.
     """
-    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", simulation_name or "").strip("_.")
-    name = name or "simulation"
-    path = Path(results_dir) / "{}_{}".format(name, datetime.now().strftime("%Y%m%d_%H%M%S"))
+    path = Path(results_dir) / "{}_{}".format(safe_name(simulation_name), datetime.now().strftime("%Y%m%d_%H%M%S"))
     path.parent.mkdir(parents=True, exist_ok=True)
     candidate = path
     number = 2

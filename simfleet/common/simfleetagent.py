@@ -277,11 +277,9 @@ class SimfleetAgent(Agent):
         """
         Publish the current XMPP Presence state of the agent.
 
-        When Presence-based registration is enabled, the update is directed
-        to the configured fleet manager. The same state may also be mirrored
-        through the registration protocol so consumers can fall back to
-        message-based Presence information when live XMPP Presence is not
-        available.
+        The configured fleet manager always receives the state in a message of
+        the registration protocol. When Presence-based registration is enabled,
+        it also receives it through live XMPP Presence.
 
         Args:
             status: Application payload carried in the Presence status field.
@@ -310,19 +308,21 @@ class SimfleetAgent(Agent):
             )
         )
 
-        self.client.send_presence(
-            pto=presence_to,
-            ptype=None if presence_type == PresenceType.AVAILABLE else presence_type.value,
-            pshow=None if show == PresenceShow.NONE else show.value,
-            pstatus=status,
-            ppriority=str(priority),
-        )
+        if self.registration_presence:
+            self.client.send_presence(
+                pto=presence_to,
+                ptype=None if presence_type == PresenceType.AVAILABLE else presence_type.value,
+                pshow=None if show == PresenceShow.NONE else show.value,
+                pstatus=status,
+                ppriority=str(priority),
+            )
 
-        if presence_to:
+        # The manager always receives the state in a message, with or without XMPP Presence.
+        if self.registration_fleet:
             try:
                 asyncio.create_task(
                     self.send_presence_update(
-                        presence_to,
+                        self.bare_jid(self.registration_fleet),
                         status,
                         presence_type,
                         show,

@@ -104,7 +104,7 @@ export function Sidebar({ controls, agents, colorBy, selectedId, search, open, o
 const DETAIL_FIELDS = [
     ["category", "Category"], ["fleet_type", "Fleet type"], ["class", "Class"],
     ["strategy", "Strategy"], ["status", "Status"], ["position", "Position"],
-    ["dest", "Destination"], ["distance", "Distance (m)"], ["speed", "Speed"],
+    ["dest", "Destination"], ["distance", "Distance (m)"], ["speed", "Speed (km/h)"],
 ];
 const HIDDEN_FIELDS = new Set(["id", "label", "icon", "path", "phase"]);
 

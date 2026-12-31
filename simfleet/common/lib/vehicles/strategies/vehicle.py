@@ -61,6 +61,7 @@ class OneShotVehicleWaitingState(VehicleStrategyBehaviour):
                         self.agent.name
                     )
                 )
+                await self.agent.sleep(5)
                 self.set_next_state(VEHICLE_WAITING)
                 return
 
@@ -239,6 +240,7 @@ class CycleVehicleWaitingState(VehicleStrategyBehaviour):
                         self.agent.name
                     )
                 )
+                await self.agent.sleep(5)
                 self.set_next_state(VEHICLE_WAITING)
                 return
 

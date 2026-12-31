@@ -14,7 +14,7 @@ from spade.agent import AuthenticationFailure, DisconnectedException
 
 from simfleet.config import settings
 from simfleet.simulator import SimulatorAgent, FAILED
-from simfleet.utils.helpers import create_run_dir, start_xmpp_server, stop_xmpp_server, write_json
+from simfleet.utils.helpers import create_run_dir, safe_name, start_xmpp_server, stop_xmpp_server, write_json
 
 # Hosts accepted by --xmpp embedded: the agents connect to the machine of their domain
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -131,7 +131,7 @@ def main(name, output, max_time, autorun, config, results_dir, xmpp, verbose):
     logger.info("Results folder: {}".format(run_dir))
 
     simulator_name = "simulator_{}@{}".format(
-        simfleet_config.simulation_name, simfleet_config.host
+        safe_name(simfleet_config.simulation_name), simfleet_config.host
     )
 
     try:

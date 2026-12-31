@@ -245,6 +245,7 @@ class AcceptFirstRequestBehaviour(TaxiCustomerStrategyBehaviour):
                     self.agent.clear_taxi_transport()
                     self.agent.set("service", None)
                     self.agent.status = CUSTOMER_WAITING
+                    await self.agent.sleep(5)
                 elif self.agent.status != CUSTOMER_IN_TRANSPORT:
                     # Before boarding, the same service waits for another transport.
                     self.agent.clear_taxi_transport()

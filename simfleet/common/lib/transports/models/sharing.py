@@ -33,6 +33,9 @@ class SharingAgent(TransportAgent):
     # Icon category used when the scenario does not give one
     default_icon = "bike"
 
+    # Speed (km/h) used when the scenario does not give one
+    default_speed = 150
+
 
 class SharingStrategyBehaviour(State):
     """

@@ -125,6 +125,9 @@ class SimfleetConfig(object):
         self.__config["station_strategy"] = self.__config.get(
             "station_strategy", "simfleet.common.lib.stations.models.chargingstation.ChargingService"
         )
+        self.__config["stop_strategy"] = self.__config.get(
+            "stop_strategy", "simfleet.common.lib.stations.models.publictransportstop.PublicTransportStopStrategyBehaviour"
+        )
         self.__config["vehicle_strategy"] = self.__config.get(
             "vehicle_strategy", "simfleet.common.lib.vehicles.strategies.vehicle.FSMOneShotVehicleBehaviour"
         )
@@ -314,6 +317,7 @@ def set_default_strategies(
         customer_strategy,
         station_strategy,
         vehicle_strategy,
+        stop_strategy,
 ):
     """
     Resolve configured default strategy import paths into Python classes.
@@ -328,6 +332,7 @@ def set_default_strategies(
         customer_strategy (str): Customer strategy class path.
         station_strategy (str): Station service/strategy class path.
         vehicle_strategy (str): Generic vehicle strategy class path.
+        stop_strategy (str): Public transport stop strategy class path.
 
     Returns:
         dict: Resolved default strategy classes indexed by agent family.
@@ -341,15 +346,17 @@ def set_default_strategies(
     class_dict['customer'] = load_class(customer_strategy)
     class_dict['station'] = load_class(station_strategy)
     class_dict['vehicle'] = load_class(vehicle_strategy)
+    class_dict['stop'] = load_class(stop_strategy)
 
     logger.debug(
-        "Loaded default strategy classes: {}, {}, {}, {}, {} and {}".format(
+        "Loaded default strategy classes: {}, {}, {}, {}, {}, {} and {}".format(
             class_dict['directory'],
             class_dict['fleetmanager'],
             class_dict['transport'],
             class_dict['customer'],
             class_dict['station'],
             class_dict['vehicle'],
+            class_dict['stop'],
         )
     )
 

@@ -165,6 +165,12 @@ class PublicTransportAgent(
             ValueError: If capacity is not greater than zero.
         """
 
+        if capacity is None:
+
+            raise ValueError(
+                "Public transport vehicle needs a capacity."
+            )
+
         capacity = int(
             capacity
         )
