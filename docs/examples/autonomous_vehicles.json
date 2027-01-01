@@ -1,0 +1,24 @@
+{
+    "simulation_name": "autonomous_vehicles",
+    "coords": [39.4699, -0.3763],
+    "zoom": 14,
+    "max_time": 120,
+    "vehicles": [
+        {
+            "name": "vehicle1",
+            "strategy": "simfleet.common.lib.vehicles.strategies.vehicle.FSMOneShotVehicleBehaviour",
+            "position": [39.4704, -0.3768],
+            "destination": [39.4748, -0.3590]
+        },
+        {
+            "name": "vehicle2",
+            "strategy": "simfleet.common.lib.vehicles.strategies.vehicle.FSMCycleVehicleBehaviour",
+            "position": [39.4615, -0.3667],
+            "destination": [39.4662, -0.3750]
+        },
+        {
+            "name": "vehicle3",
+            "delay": 5
+        }
+    ]
+}

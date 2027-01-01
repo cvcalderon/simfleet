@@ -1,0 +1,79 @@
+{
+    "simulation_name": "electric_taxi_service",
+    "coords": [39.4699, -0.3763],
+    "zoom": 14,
+    "max_time": 200,
+    "fleetmanager_strategy": "simfleet.common.lib.fleet.strategies.taxifleetmanager.TaxiFleetManagerStrategy",
+    "transport_strategy": "simfleet.common.lib.transports.strategies.electrictaxi.FSMElectricTaxiBehaviour",
+    "customer_strategy": "simfleet.common.lib.customers.strategies.taxicustomer.AcceptFirstElectricTaxiRequestBehaviour",
+    "fleets": [
+        {
+            "name": "fleet1",
+            "class": "simfleet.common.agents.fleetmanager.FleetManagerAgent",
+            "fleet_type": "electric_taxi"
+        }
+    ],
+    "transports": [
+        {
+            "name": "taxi1",
+            "class": "simfleet.common.lib.transports.models.electrictaxi.ElectricTaxiAgent",
+            "fleet_type": "electric_taxi",
+            "registration": {"fleet": "fleet1"},
+            "service": "electricity",
+            "autonomy": 30,
+            "current_autonomy": 4,
+            "position": [39.4704, -0.3768],
+            "speed": 500
+        },
+        {
+            "name": "taxi2",
+            "class": "simfleet.common.lib.transports.models.electrictaxi.ElectricTaxiAgent",
+            "fleet_type": "electric_taxi",
+            "registration": {"fleet": "fleet1"},
+            "service": "electricity",
+            "autonomy": 30
+        }
+    ],
+    "customers": [
+        {
+            "name": "customer1",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "electric_taxi",
+            "position": [39.4748, -0.3590],
+            "destination": [39.4615, -0.3667]
+        },
+        {
+            "name": "customer2",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "electric_taxi"
+        },
+        {
+            "name": "customer3",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "electric_taxi",
+            "delay": 5
+        },
+        {
+            "name": "customer4",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "electric_taxi",
+            "delay": 10
+        }
+    ],
+    "stations": [
+        {
+            "name": "station1",
+            "class": "simfleet.common.lib.stations.models.chargingstation.ChargingStationAgent",
+            "position": [39.4662, -0.3750],
+            "services": [
+                {
+                    "type": "electricity",
+                    "mode": "behaviour",
+                    "behaviour": "simfleet.common.lib.stations.models.chargingstation.ChargingService",
+                    "slots": 1,
+                    "args": {"power": 5}
+                }
+            ]
+        }
+    ]
+}

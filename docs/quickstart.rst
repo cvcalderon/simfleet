@@ -28,12 +28,12 @@ These are its parts:
   lasts, in seconds.
 * ``fleets`` has the **fleet manager**. It receives the requests of the customers and gives each one to a taxi.
 * ``transports`` has the **taxis**, with their initial position and their speed in km/h. The speed is very high on
-  purpose, so you do not have to wait. ``registration`` says which fleet each taxi belongs to; the manager only uses
-  the taxis with ``"presence": true``.
+  purpose, so you do not have to wait. ``registration`` says which fleet each taxi belongs to.
 * ``customers`` has the **customers**: where each one is and where it wants to go. The third one appears five seconds
   after the start (``delay``).
 
-Every position is written as ``[latitude, longitude]``.
+.. note::
+    Every position is written as ``[latitude, longitude]``.
 
 2. Start SimFleet
 =================
@@ -52,7 +52,8 @@ SimFleet creates the agents and waits for you. It is ready when you see these li
     ...
     Simulation state: READY
 
-Leave the terminal open: the simulation runs in it.
+.. note::
+    Leave the terminal open: the simulation runs in it.
 
 3. Run the simulation
 =====================
@@ -69,7 +70,8 @@ of the simulation at the top.
 Press **Run**. The two taxis go to pick up the first two customers and take them to their destinations. The third
 customer has to wait, because no taxi is free.
 
-A circle with a number is a group of agents that are close to each other: click it, or zoom in, to separate them.
+.. hint::
+    A circle with a number is a group of agents that are close to each other: click it, or zoom in, to separate them.
 
 4. Look at an agent
 ===================
@@ -104,8 +106,11 @@ the simulation and its date. These are the main files:
 * ``simulation.log``: the messages of the terminal.
 
 Open ``simfleet_metrics_taxi.json`` and look for ``waiting_time_s`` in each service: the seconds that each customer
-waited for the taxi. The first two customers waited 10 and 14 seconds. ``customer3`` waited 83 seconds, because both
-taxis were busy. Your numbers will be similar, but not the same: they depend a little on each run.
+waited for the taxi. The first two customers waited 13 and 9 seconds. ``customer3`` waited 78 seconds, because both
+taxis were busy.
+
+.. note::
+    Your numbers will be similar, but not the same: they depend a little on each run.
 
 6. Add a taxi
 =============
@@ -118,7 +123,7 @@ Would one more taxi help? In ``taxis.json``, write a comma after the ``}`` that 
         "name": "taxi3",
         "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
         "fleet_type": "taxi",
-        "registration": {"fleet": "fleet1", "presence": true},
+        "registration": {"fleet": "fleet1"},
         "position": [39.4600, -0.3650],
         "speed": 500
     }
@@ -129,12 +134,15 @@ Run it again. With ``--autorun`` it starts without pressing **Run**:
 
     simfleet --config taxis.json --xmpp embedded --autorun
 
-Now ``customer3`` waits 8 seconds instead of 83: the new taxi was free and close to it.
+Now ``customer3`` waits 8 seconds instead of 78: the new taxi was free and close to it.
 
 You have written a scenario, run it, and used its results to compare two fleets.
 
 Next steps
 ==========
 
-* :doc:`advanced-config` describes the scenario file, the other services and the options of the command.
-* :doc:`metrics` explains the events and the metrics.
+* :doc:`how-simfleet-works`: the agents, the strategies and the life of a simulation.
+* :doc:`configuration-file`: how to write your own scenario.
+* :doc:`running-a-simulation`: the options of the command, the servers and the web page.
+* :doc:`results`: the files, the metrics and the events of a simulation.
+* :doc:`services/taxi`: all the fields of the service that you have used.

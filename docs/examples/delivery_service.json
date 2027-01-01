@@ -1,0 +1,64 @@
+{
+    "simulation_name": "delivery_service",
+    "coords": [39.4699, -0.3763],
+    "zoom": 14,
+    "max_time": 200,
+    "fleetmanager_strategy": "simfleet.common.lib.fleet.strategies.taxifleetmanager.TaxiFleetManagerStrategy",
+    "transport_strategy": "simfleet.common.lib.transports.strategies.delivery.FSMDeliveryBehaviour",
+    "customer_strategy": "simfleet.common.lib.customers.strategies.taxicustomer.AcceptFirstDeliveryRequestBehaviour",
+    "fleets": [
+        {
+            "name": "fleet1",
+            "class": "simfleet.common.agents.fleetmanager.FleetManagerAgent",
+            "fleet_type": "delivery"
+        }
+    ],
+    "transports": [
+        {
+            "name": "delivery1",
+            "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
+            "fleet_type": "delivery",
+            "registration": {"fleet": "fleet1"},
+            "icon": "truck",
+            "position": [39.4704, -0.3768],
+            "speed": 500
+        },
+        {
+            "name": "delivery2",
+            "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
+            "fleet_type": "delivery",
+            "registration": {"fleet": "fleet1"},
+            "icon": "truck"
+        }
+    ],
+    "customers": [
+        {
+            "name": "package1",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "delivery",
+            "icon": "package",
+            "position": [39.4748, -0.3590],
+            "destination": [39.4615, -0.3667]
+        },
+        {
+            "name": "package2",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "delivery",
+            "icon": "package"
+        },
+        {
+            "name": "package3",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "delivery",
+            "icon": "package",
+            "delay": 5
+        },
+        {
+            "name": "package4",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "delivery",
+            "icon": "package",
+            "delay": 10
+        }
+    ]
+}

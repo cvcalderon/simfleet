@@ -15,7 +15,7 @@
             "name": "taxi1",
             "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
             "fleet_type": "taxi",
-            "registration": {"fleet": "fleet1", "presence": true},
+            "registration": {"fleet": "fleet1"},
             "position": [39.4669, -0.3772],
             "speed": 500
         },
@@ -23,7 +23,7 @@
             "name": "taxi2",
             "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
             "fleet_type": "taxi",
-            "registration": {"fleet": "fleet1", "presence": true},
+            "registration": {"fleet": "fleet1"},
             "position": [39.4748, -0.3590],
             "speed": 500
         }

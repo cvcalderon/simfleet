@@ -1,0 +1,58 @@
+{
+    "simulation_name": "taxi_service",
+    "coords": [39.4699, -0.3763],
+    "zoom": 14,
+    "max_time": 200,
+    "fleetmanager_strategy": "simfleet.common.lib.fleet.strategies.taxifleetmanager.TaxiFleetManagerStrategy",
+    "transport_strategy": "simfleet.common.lib.transports.strategies.taxi.FSMTaxiBehaviour",
+    "customer_strategy": "simfleet.common.lib.customers.strategies.taxicustomer.AcceptFirstTaxiRequestBehaviour",
+    "fleets": [
+        {
+            "name": "fleet1",
+            "class": "simfleet.common.agents.fleetmanager.FleetManagerAgent",
+            "fleet_type": "taxi"
+        }
+    ],
+    "transports": [
+        {
+            "name": "taxi1",
+            "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
+            "fleet_type": "taxi",
+            "registration": {"fleet": "fleet1"},
+            "position": [39.4704, -0.3768],
+            "speed": 500
+        },
+        {
+            "name": "taxi2",
+            "class": "simfleet.common.lib.transports.models.taxi.TaxiAgent",
+            "fleet_type": "taxi",
+            "registration": {"fleet": "fleet1"}
+        }
+    ],
+    "customers": [
+        {
+            "name": "customer1",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "taxi",
+            "position": [39.4748, -0.3590],
+            "destination": [39.4615, -0.3667]
+        },
+        {
+            "name": "customer2",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "taxi"
+        },
+        {
+            "name": "customer3",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "taxi",
+            "delay": 5
+        },
+        {
+            "name": "customer4",
+            "class": "simfleet.common.lib.customers.models.taxicustomer.TaxiCustomerAgent",
+            "fleet_type": "taxi",
+            "delay": 10
+        }
+    ]
+}

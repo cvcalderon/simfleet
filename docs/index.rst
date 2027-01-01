@@ -20,8 +20,19 @@ Start with :doc:`installation` and :doc:`quickstart`.
    :maxdepth: 2
    :caption: User guide
 
-   advanced-config
-   metrics
+   how-simfleet-works
+   configuration-file
+   running-a-simulation
+   results
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Transport services
+
+   services/taxi
+   services/delivery
+   services/electric-taxi
+   services/vehicles
 
 .. toctree::
    :maxdepth: 1
